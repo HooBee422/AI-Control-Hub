@@ -1,0 +1,13 @@
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/src/
+/src/*
+!/src/*.cs
+!/src/build.ps1
+!/src/rail.manifest
+!/icons/
+/icons/*
+!/icons/[0-5].png
+!/AI中控台预览.png

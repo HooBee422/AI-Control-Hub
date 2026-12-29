@@ -118,11 +118,20 @@ internal static partial class Native {
         // request instead and disappears as soon as it responds again.
         const uint HideOnly=0x297,Posted=0x4000;
         bool hideLater;
+        int hidePosted;
+        // Let the posted hide drain before considering a visible HWND a new
+        // activation. Otherwise every fast switch queues one more hide.
+        bool HidePending {get{return hideLater&&unchecked((uint)(Environment.TickCount-hidePosted))<450;}}
         void Conceal(){
             var h=Target.H;
             if(!IsWindowVisible(h))return;
-            if(Stuck(h)){hideLater=true;SetWindowPos(h,IntPtr.Zero,0,0,0,0,HideOnly|Posted);}
-            else SetWindowPos(h,IntPtr.Zero,0,0,0,0,HideOnly);
+            if(Stuck(h,SwitchProbeMs)){
+                hidePosted=Environment.TickCount;
+                hideLater=SetWindowPos(h,IntPtr.Zero,0,0,0,0,HideOnly|Posted);
+            }else{
+                hideLater=false;
+                SetWindowPos(h,IntPtr.Zero,0,0,0,0,HideOnly);
+            }
         }
         // Windows hides the dialogs of a minimized app with it, and remembers
         // in each of them that it has to come back. False if one is busy.
@@ -173,8 +182,8 @@ internal static partial class Native {
         internal bool Late {get;private set;}
         internal bool Live {get{return Target!=null&&Target.Alive;}}
         internal bool Reappeared {
-            get{return !Active&&!primed&&!working&&Live&&IsWindowVisible(Target.H)&&
-                !IsIconic(Target.H)&&IsWindowEnabled(Target.H)&&!Stuck(Target.H);}
+            get{return !Active&&!primed&&!working&&!HidePending&&Live&&IsWindowVisible(Target.H)&&
+                !IsIconic(Target.H)&&IsWindowEnabled(Target.H);}
         }
         Placement original;
         IntPtr host;
@@ -275,7 +284,7 @@ internal static partial class Native {
         }
         void KeepClip(){
             if(working||!Active||hidden||primed||cornerOnly||!masked||!Live||last.W<=0||reclips>=MaxReclips||
-                ClipIntact()||Stuck(Target.H))return;
+                ClipIntact()||Stuck(Target.H,SwitchProbeMs))return;
             reclips++;working=true;
             try{Mask(last.W+trimLeft+trimRight,last.H+trimTop+trimBottom);}
             catch(InvalidOperationException){maskDpi=0;}
@@ -386,6 +395,45 @@ internal static partial class Native {
             return best!=0;
         }
 #if TEST
+        internal static bool CheckBusyJoin(IntPtr parent,Target guest){
+            var dock=new Dock(null){host=parent,Target=guest};
+            return !dock.TryJoin(parent,guest,70,false)&&dock.Late&&!dock.Active&&!IsWindowVisible(guest.H);
+        }
+        internal static bool CheckSwitchCycle(IntPtr parent,IntPtr h,string app){
+            var guest=new Target{App=app,H=h,Pid=me};
+            var dock=new Dock(null,()=>154){host=parent,Target=guest};
+            try{
+                if(!dock.TryJoin(parent,guest,96,false)||!dock.ClipIntact())return false;
+                dock.Park();
+                if(IsWindowVisible(h))return false;
+                // The previous posted hide has already been delivered.
+                dock.hideLater=true;dock.hidePosted=Environment.TickCount;
+                if(!dock.Prime(parent,guest,96)||dock.cornerOnly!=guest.NativeEditor)return false;
+                dock.CancelPrime();
+                if(IsWindowVisible(h)||dock.cornerOnly||!dock.ClipIntact())return false;
+                if(!dock.Prime(parent,guest,96)||!dock.TryJoin(parent,guest,96,false))return false;
+                var area=Client(parent);var body=Client(h);
+                return dock.Active&&IsWindowVisible(h)&&!dock.primed&&!dock.cornerOnly&&dock.ClipIntact()&&
+                    body.L==area.L+96&&body.R==area.R-154&&body.T==area.T&&body.B==area.B;
+            }finally{
+                dock.clipEpoch++;dock.WatchGuest(false);dock.WatchToolbar(false);
+                dock.Active=false;dock.RemoveBackdrop();dock.ForgetClip();
+            }
+        }
+        internal static bool CheckAway(IntPtr parent,IntPtr h){
+            var guest=new Target{App="Claude",H=h,Pid=me};
+            var dock=new Dock(null){host=parent,Target=guest};
+            try{
+                if(!dock.TryJoin(parent,guest,96,false))return false;
+                dock.Away(true);
+                if(!IsWindowVisible(h))return false; // the frame is still there
+                dock.hidden=true;dock.Away(true);
+                return dock.Active&&!IsWindowVisible(h);
+            }finally{
+                dock.clipEpoch++;dock.WatchGuest(false);dock.WatchToolbar(false);
+                dock.Active=false;dock.RemoveBackdrop();dock.ForgetClip();
+            }
+        }
         [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr r,int x,int y);
         internal static bool CheckClipRecovery(IntPtr h){
             var d=new Dock(null){Target=new Target{App="Muse",H=h,Pid=me},Active=true,cutWidth=174,cutHeight=40,
@@ -458,7 +506,7 @@ internal static partial class Native {
                     tip=null;
             }
             if(tip==null?currentTip==null:tip.Same(currentTip))return;
-            if(Stuck(Target.H))return;
+            if(Stuck(Target.H,SwitchProbeMs))return;
             int lo=0,hi=0;
             if(tip!=null){
                 lo=Math.Max(last.W-cutWidth,last.W-width+tip.from-3*unit);
@@ -493,11 +541,14 @@ internal static partial class Native {
         }
         internal bool Prime(IntPtr parent,Target t,int x){
             if(Active||!Live||working||Target.H!=t.H||host!=parent||IsWindowVisible(t.H)||
-               IsIconic(t.H)||IsZoomed(t.H)||Stuck(t.H)||!IsWindowEnabled(t.H))return false;
-            primed=true;
+               IsIconic(t.H)||IsZoomed(t.H)||Stuck(t.H,SwitchProbeMs)||!IsWindowEnabled(t.H))return false;
+            // A hidden HWND has already consumed any previous posted hide.
+            hideLater=false;primed=true;
             try {
                 hidden=false;
-                Align(x,!masked||maskDpi!=GetDpiForWindow(t.H)||!last.Equals(Client(t.H)));
+                if(!Align(x,!masked||maskDpi!=GetDpiForWindow(t.H)||!last.Equals(Client(t.H)))){
+                    CancelPrime();return false;
+                }
                 bool atFront=t.NativeEditor&&StageCorner(t.H);
                 if(!SetWindowPos(t.H,atFront?IntPtr.Zero:parent,0,0,0,0,0x253)){CancelPrime();return false;}
                 TaskButton(true);
@@ -510,12 +561,12 @@ internal static partial class Native {
             if(!Active&&Live&&IsWindowVisible(Target.H))
                 Conceal();
             // Join restores the clip of a guest that is busy now.
-            try{if(!cornerOnly||!Live||!Stuck(Target.H))RestoreClip();}catch(InvalidOperationException){maskDpi=0;}
+            try{if(!cornerOnly||!Live||!Stuck(Target.H,SwitchProbeMs))RestoreClip();}catch(InvalidOperationException){maskDpi=0;}
         }
-        internal void Join(IntPtr parent,Target t,int x){
-            if(!t.Alive||!t.NativeWindow||GetParent(t.H)!=IntPtr.Zero||Stuck(t.H,700)||!IsWindowEnabled(t.H))
+        internal bool TryJoin(IntPtr parent,Target t,int x,bool focus){
+            if(!t.Alive||!t.NativeWindow||GetParent(t.H)!=IntPtr.Zero||!IsWindowEnabled(t.H))
                 throw new InvalidOperationException("请先处理应用中的弹窗");
-            if(Live&&Target.H!=t.H&&!Restore())throw new InvalidOperationException("请先还原原窗口");
+            if(Target!=null&&(!Live||Target.H!=t.H)&&!Restore())throw new InvalidOperationException("请先还原原窗口");
             if(!Live)Capture(parent,t);
             try{
                 absent=0;
@@ -523,19 +574,26 @@ internal static partial class Native {
                 if(IsZoomed(t.H))ShowWindow(t.H,9);
                 // Keep the same client and clip between visits. A forced resize
                 // invalidates the window's backing store even if nothing moved.
-                bool prepared=primed;primed=false;Active=true;hidden=false;left=x;
+                bool prepared=primed;
                 bool resized=!masked||maskDpi!=GetDpiForWindow(t.H)||!last.Equals(Client(t.H))||(!prepared&&visibleEnd>visibleStart);
-                Align(x,resized);RestoreClip();
+                // Leave the previous dock active until the new layout succeeds.
+                if(!Align(x,resized,joining:true))return false;
+                primed=false;Active=true;hidden=false;
+                RestoreClip();
                 if(!IsWindowVisible(t.H)){
+                    hideLater=false;
                     if(!SetWindowPos(t.H,IntPtr.Zero,0,0,0,0,0x253))
                         throw new InvalidOperationException("应用未能显示");
                 }else Lift(t.H);
                 WatchGuest(true);WatchToolbar(true);
-                if(GetForegroundWindow()!=t.H)SetForegroundWindow(t.H);
-                if(GetForegroundWindow()==host)Uncover();else FollowGuest();
+                if(focus){
+                    if(GetForegroundWindow()!=t.H)SetForegroundWindow(t.H);
+                    if(GetForegroundWindow()==host)Uncover();else FollowGuest();
+                }
                 Backdrop();if(!prepared)TaskButton(true);
                 KeepClip();SettleClip();
                 tries=1;
+                return true;
             }catch{Restore();throw;}
         }
         // Take over a window that opened while the frame is away, without
@@ -543,24 +601,49 @@ internal static partial class Native {
         internal bool Tuck(IntPtr parent,Target t){
             if(Live)return Target.H==t.H;
             if(!t.Alive||!t.NativeWindow||GetParent(t.H)!=IntPtr.Zero||Stuck(t.H)||!IsWindowEnabled(t.H))return false;
-            try{Capture(parent,t);}catch(InvalidOperationException){return false;}
+            try{Capture(parent,t,true);}catch(InvalidOperationException){return false;}
             Conceal();TaskButton(true);
             return true;
         }
         // It can show itself again while it is still starting.
         internal void TuckAgain(){if(Live&&(!Active||hidden))Conceal();}
-        void Capture(IntPtr parent,Target t){
+        // With the frame away its own dialogs must not stay behind either.
+        // The page in view is handled by HostState.
+        internal void Away(bool away){
+            if(!Live)return;
+            if(Active){
+                // It can also show itself again after HostState has hidden it.
+                if(away&&!HidePending)TuckAgain();
+                return;
+            }
+            if(away){
+                if(!HidePending)TuckAgain();
+                if(!popupsDown)popupsDown=Popups(Target.H,false);
+            }else if(popupsDown)popupsDown=!Popups(Target.H,true);
+        }
+        // Quiet: restoring a maximized window would show and activate it.
+        // Join does that later, when the user opens the page.
+        void Capture(IntPtr parent,Target t,bool quiet=false){
                 // Writing the same style back only checks our access to it.
                 if(SetBits(t.H,-16,Style(t.H))==0)throw new InvalidOperationException("权限不同，已切到独立窗口");
                 original=Read(t.H);
                 // Chromium clips a maximized window itself. Judge the region
                 // only after the window is back to its normal state.
-                if(IsZoomed(t.H))ShowWindow(t.H,9);
-                if(!Unmasked(t.H)){
-                    var p=original;SetWindowPlacement(t.H,ref p);
+                bool big=IsZoomed(t.H);
+                if(big&&!quiet)ShowWindow(t.H,9);
+                if(!(big&&quiet)&&!Unmasked(t.H)){
+                    // Only undo our own change. Setting a placement activates
+                    // the window, and a refused one is offered again and again.
+                    if(big){var p=original;SetWindowPlacement(t.H,ref p);}
                     throw new InvalidOperationException("已有自定义窗口形状，使用原窗口");
                 }
-                Guard.Hold(t,original);Target=t;host=parent;
+                try{original=Guard.Hold(t,original);}
+                catch(InvalidOperationException){
+                    // Unmaximizing for the shape check was the only change so far.
+                    if(original.show==3&&t.Alive&&!Stuck(t.H,SwitchProbeMs))SetWindowPlacement(t.H,ref original);
+                    throw;
+                }
+                Target=t;host=parent;
                 transitionsDisabled=SetInstant(t.H,true);
                 int enabled;
                 if(DwmGetWindowAttribute(t.H,1,out enabled,4)==0&&enabled!=0){
@@ -593,35 +676,47 @@ internal static partial class Native {
         internal static bool CanSwap(IntPtr frame,IntPtr guest){
             return guest!=IntPtr.Zero&&GetWindow(frame,NextWindow)==guest;
         }
-        internal void Uncover(){
+        internal void Uncover(){Front(false);}
+        internal void Raise(){
+            if(Active&&Live&&GetForegroundWindow()==Target.H){FollowGuest();return;}
+            Front(true);
+        }
+        void Front(bool focus){
             if(working||!Active||hidden||!Live||last.W<=0||IsIconic(host)||!IsWindowEnabled(host)||GetForegroundWindow()!=host)return;
             var h=Target.H;
-            if(!IsWindowVisible(h)||!IsWindowEnabled(h)||IsIconic(h)||Stuck(h))return;
+            if(!IsWindowVisible(h)||!IsWindowEnabled(h)||IsIconic(h))return;
             var p=new XY{X=last.L+last.W/2,Y=last.T+last.H/2};
-            if(GetAncestor(WindowFromPoint(p),2)!=host)return;
+            var top=GetAncestor(WindowFromPoint(p),2);
+            focus=focus&&(GetKeyState(1)&0x8000)==0;
+            if(top!=host&&(!focus||(!Target.NativeEditor&&top==h)))return;
+            if(Stuck(h,SwitchProbeMs)||GetForegroundWindow()!=host)return;
             working=true;
             try{
-                Lift(h);
-                // During WM_ACTIVATE the other process may still be below
-                // the old foreground window. Lowering the frame to that
-                // position would bury both. First make them neighbours.
-                if(GetForegroundWindow()!=host||GetAncestor(WindowFromPoint(p),2)!=host)return;
-                if(!CanSwap(host,h))SetWindowPos(h,host,0,0,0,0,StackOnly);
-                if(CanSwap(host,h)&&GetForegroundWindow()==host)
-                    SetWindowPos(host,h,0,0,0,0,StackOnly);
+                if(top==host){
+                    Lift(h);
+                    // Never lower the frame past an intervening window.
+                    if(GetForegroundWindow()!=host)return;
+                    if(GetAncestor(WindowFromPoint(p),2)==host){
+                        if(!CanSwap(host,h))SetWindowPos(h,host,0,0,0,0,StackOnly);
+                        if(CanSwap(host,h)&&GetForegroundWindow()==host)
+                            SetWindowPos(host,h,0,0,0,0,StackOnly);
+                    }
+                }
             }finally{working=false;}
+            if(focus&&(Target.NativeEditor||GetAncestor(WindowFromPoint(p),2)!=h)&&GetForegroundWindow()==host)
+                SetForegroundWindow(h);
         }
 
-        internal void Align(int x,bool force){
-            if((!Active&&!primed)||!Live||hidden||working||IsIconic(host))return;
+        internal bool Align(int x,bool force,bool joining=false){
+            if((!joining&&((!Active&&!primed)||hidden))||!Live||working||IsIconic(host))return false;
             working=true;
             try{
-                left=x;
                 var c=Client(host);int w=Layout.BodyWidth(c.W,x,rightInset),h=c.H;
-                if(w<300||h<200)return;
+                if(w<300||h<200)return false;
                 int l=c.L+x,top=c.T;
-                if(!force&&last.L==l&&last.T==top&&last.W==w&&last.H==h){Late=false;return;}
-                if(Stuck(Target.H)){Late=true;return;}
+                if(!force&&last.L==l&&last.T==top&&last.W==w&&last.H==h){left=x;Late=false;return true;}
+                if(Stuck(Target.H,SwitchProbeMs)){Late=true;return false;}
+                left=x;
                 Late=false;
                 bool resize=force||last.W!=w||last.H!=h;
                 if(resize){sampleEpoch++;Measure();}
@@ -637,6 +732,7 @@ internal static partial class Native {
                 }
                 last=new Box(l,top,l+w,top+h);if(resize&&underBody!=IntPtr.Zero)Backdrop();
                 if(resize){reclips=0;SettleClip();}
+                return true;
             }finally{working=false;}
         }
         internal void Park(){
@@ -657,23 +753,13 @@ internal static partial class Native {
             }else{
                 // Still busy: stay hidden, the next tick tries again.
                 if(hidden){
-                    if(Stuck(Target.H))return;
-                    hidden=false;absent=0;Align(left,true);SetWindowPos(Target.H,IntPtr.Zero,0,0,0,0,0x253);TaskButton(true);Backdrop();
+                    if(!Align(left,true,joining:true))return;
+                    if(!IsWindowVisible(Target.H))hideLater=false;
+                    if(!SetWindowPos(Target.H,IntPtr.Zero,0,0,0,0,0x253))return;
+                    hidden=false;absent=0;TaskButton(true);Backdrop();
                 }
                 if(popupsDown)popupsDown=!Popups(Target.H,true);
             }
-        }
-        internal void Raise(){
-            if(Active&&Live&&GetForegroundWindow()==Target.H){FollowGuest();return;}
-            Uncover();
-            if(working||!Active||hidden||!Live||last.W<=0||IsIconic(host)||!IsWindowEnabled(host)||GetForegroundWindow()!=host)return;
-            var h=Target.H;
-            if((GetKeyState(1)&0x8000)!=0||!IsWindowVisible(h)||!IsWindowEnabled(h)||IsIconic(h)||Stuck(h))return;
-            var p=new XY{X=last.L+last.W/2,Y=last.T+last.H/2};
-            var top=GetAncestor(WindowFromPoint(p),2);
-            // The centre can still be covered during a taskbar restore.
-            // Check actual activation again before handing off the keyboard.
-            if((Target.NativeEditor||top!=h)&&GetForegroundWindow()==host)SetForegroundWindow(h);
         }
         internal void Tick(){
             if(!Live||!Active||working)return;
@@ -684,10 +770,10 @@ internal static partial class Native {
             // Not ours to undo, unless our own late request has hidden it.
             if(!IsWindowVisible(h)&&!hideLater){absent++;return;}
             absent=0;
-            if(hideLater&&IsWindowVisible(h)&&!Stuck(h))hideLater=false;
+            if(hideLater&&!HidePending&&IsWindowVisible(h)&&!Stuck(h,SwitchProbeMs))hideLater=false;
             if(fg!=host&&fg!=h)return;
             if(!IsWindowVisible(h)||IsIconic(h)||IsZoomed(h)){
-                if(Stuck(h))return;
+                if(Stuck(h,SwitchProbeMs))return;
                 hideLater=false;ShowWindow(h,9);Align(left,true);TaskButton(true);
             }
             if(fg==host)Raise();

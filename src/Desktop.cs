@@ -63,6 +63,7 @@ internal static partial class Native {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr w,IntPtr l,uint flags,uint ms,out IntPtr result);
     // Windows needs five seconds to call a window hung. Until then every
     // synchronous move of a busy guest would freeze this frame as well.
+    internal const int SwitchProbeMs=16;
     internal static bool Stuck(IntPtr h,int ms=100){
         IntPtr unused;
         return IsHungAppWindow(h)||(SendMessageTimeout(h,0,IntPtr.Zero,IntPtr.Zero,2,(uint)ms,out unused)==IntPtr.Zero&&IsWindow(h));
@@ -148,7 +149,10 @@ internal static partial class Native {
     [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] internal static extern int SetThreadDpiHostingBehavior(int value);
+    [DllImport("user32.dll",EntryPoint="SetThreadDpiHostingBehavior",ExactSpelling=true)] static extern int SetHosting(int value);
+    internal static int SetThreadDpiHostingBehavior(int value){
+        try{return SetHosting(value);}catch(EntryPointNotFoundException){return -1;}
+    }
     [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr a,IntPtr b);
     [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr h,IntPtr r,bool redraw);
     [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int l,int t,int r,int b);
@@ -184,7 +188,7 @@ internal static partial class Native {
         Change(h,-16,Style(h)|0x02000000);
     }
     internal static bool LeftButtonUp(){return (GetKeyState(1)&0x8000)==0;}
-    internal sealed class Layout {
+    internal sealed partial class Layout {
         const int child=0x40000000,visible=0x10000000,chrome=0x00CF0000;
         sealed class Entry {
             internal Target t;
@@ -222,6 +226,7 @@ internal static partial class Native {
         public IEnumerable<Target> Managed { get {
             var result=map.Values.Where(e=>e.t.Alive).Select(e=>e.t).ToList();
             foreach(var dock in docks)if(dock.Live)result.Add(dock.Target);
+            result.AddRange(extras.Where(t=>t.Alive));
             return result;
         } }
         public IntPtr Current {get{return Floating.Active&&Floating.Live?Floating.Target.H:active==null?IntPtr.Zero:active.t.H;}}
@@ -432,7 +437,7 @@ internal static partial class Native {
             if(t==null||!t.Alive||t.H==Current||IsIconic(parent)||!IsWindowVisible(parent))return 0;
             if(t.NativeWindow){
                 var dock=DockFor(t);
-                return dock.Prime(parent,t,x)?(t.Platform==3?44:18):0;
+                return dock.Prime(parent,t,x)?(t.Platform==3?44:15):0;
             }
             // Only expose a slot under a current top-level client. Embedded to
             // embedded switches already complete in a single paint.
@@ -450,21 +455,22 @@ internal static partial class Native {
             if(prior!=null&&prior!=active&&IsWindow(prior.slot))ShowWindow(prior.slot,0);
         }
 
-        public void Switch(IntPtr parent,Target app,int x,bool focus){
+        // A busy guest is retryable. Never retire the current window on this path.
+        public bool TrySwitch(IntPtr parent,Target app,int x,bool focus){
             if(!app.Alive)throw new InvalidOperationException("窗口已关闭");
-            if(Stuck(app.H,700))throw new InvalidOperationException("应用暂时没有响应，请稍后再切换");
+            if(Stuck(app.H,SwitchProbeMs))return false;
             if(app.H==Current&&IsWindowVisible(app.H)&&!IsIconic(app.H)&&!IsZoomed(app.H)&&Has(app.H)){
                 Resize(parent,x);
                 if(focus){
                     if(Floating.Active)Floating.Raise();
                     else if(GetForegroundWindow()==parent)SetFocus(app.H);
                 }
-                return;
+                return true;
             }
             if(app.NativeWindow){
                 if(!Supported(app))throw new InvalidOperationException("未找到应用主窗口");
                 var nextDock=DockFor(app);
-                nextDock.Join(parent,app,x);
+                if(!nextDock.TryJoin(parent,app,x,focus))return false;
                 foreach(var dock in docks)if(dock!=nextDock)dock.Park();
 
                 var outgoing=active;active=null;Retire(outgoing);
@@ -472,7 +478,7 @@ internal static partial class Native {
                     RecoverFocus(parent);
                     if(GetForegroundWindow()==parent)nextDock.Raise();
                 }
-                return;
+                return true;
             }
             Entry next;
             if(!map.TryGetValue(app.H,out next)||!next.t.Alive)next=Join(parent,app,x);
@@ -493,6 +499,7 @@ internal static partial class Native {
             if(prev!=null&&prev!=next&&IsWindow(prev.slot))ShowWindow(prev.slot,0);
             foreach(var dock in docks)dock.Park();
             if(focus){RecoverFocus(parent);if(GetForegroundWindow()==parent)SetFocus(app.H);}
+            return true;
         }
         // Foreground activation of another process completes asynchronously.
         // Windows can report the previous (now hidden) dock as foreground.
@@ -504,7 +511,7 @@ internal static partial class Native {
                 if(old.Active||old.Target==null||old.Target.H!=fg||!old.Live)continue;
                 var target=Current;
                 if(target==IntPtr.Zero||!IsWindowVisible(target)||!IsWindowEnabled(target)||
-                    IsIconic(target)||Stuck(target)||GetForegroundWindow()!=fg)return;
+                    IsIconic(target)||Stuck(target,SwitchProbeMs)||GetForegroundWindow()!=fg)return;
                 if(Floating.Active){
                     SetWindowPos(target,IntPtr.Zero,0,0,0,0,0x213);
                     if(GetForegroundWindow()==fg||GetForegroundWindow()==parent)SetForegroundWindow(target);
@@ -549,7 +556,8 @@ internal static partial class Native {
         }
         public bool Restore(){
             CancelPrime();ClearCovered();
-            bool ok=true;foreach(var dock in docks)ok&=dock.Restore();
+            Unstow(IntPtr.Zero);
+            bool ok=extras.Count==0;foreach(var dock in docks)ok&=dock.Restore();
             foreach(var e in map.Values.OrderBy(e=>e==active?1:0).ToArray()){
                 try{if(!Release(e))ok=false;}catch{ok=false;}
             }

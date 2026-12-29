@@ -15,16 +15,20 @@ using J=System.Collections.Generic.Dictionary<string,object>;
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly:System.Reflection.AssemblyTitle("AI中控台")]
 [assembly:System.Reflection.AssemblyProduct("AI中控台")]
-[assembly:System.Reflection.AssemblyVersion("0.7.10.0")]
+[assembly:System.Reflection.AssemblyVersion("0.7.17.0")]
 namespace AIRail {
 internal static class Program {
     [STAThread]
     static int Main(string[] args) {
         string held=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"build","attached.txt");
         if(args.Length==2&&args[0]=="--guard")return Native.Guard.Watch(args[1],held);
-        // Precompile the methods used by the previous launch in the background.
-        System.Runtime.ProfileOptimization.SetProfileRoot(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"build"));
-        System.Runtime.ProfileOptimization.StartProfile("startup.jit");
+        try{
+            // Precompile the methods used by the previous launch in the background.
+            string work=Path.GetDirectoryName(held);
+            Directory.CreateDirectory(work);
+            System.Runtime.ProfileOptimization.SetProfileRoot(work);
+            System.Runtime.ProfileOptimization.StartProfile("startup.jit");
+        }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}catch(NotSupportedException){}
         Native.SetThreadDpiHostingBehavior(1);
         try{
 #if TEST
@@ -67,6 +71,38 @@ internal static class Check {
         using(var f=File.Create(path))png.Save(f);
         w.Close();
     }
+    // Real, separate Win32 message queue. Never block a user's application
+    // or show a test window. The worker deliberately ignores WM_NULL first.
+    static void CheckSlowWindow(Native.Layout mgr,IntPtr parent,Target next){
+        var guest=new Target{App="Codex",Pid=(uint)Process.GetCurrentProcess().Id};
+        using(var ready=new ManualResetEvent(false))
+        using(var resume=new ManualResetEvent(false))
+        using(var stop=new ManualResetEvent(false)){
+            var worker=new Thread(delegate(){
+                guest.H=CreateWindowEx(0x80,"STATIC","Busy Test",0x00CF0000,-6000,-6000,640,490,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+                try{
+                    ready.Set();
+                    if(resume.WaitOne(5000))
+                        while(!stop.WaitOne(1))System.Windows.Forms.Application.DoEvents();
+                }finally{if(guest.H!=IntPtr.Zero)DestroyWindow(guest.H);}
+            });
+            worker.IsBackground=true;worker.Start();
+            try{
+                Test(ready.WaitOne(3000)&&guest.Alive,"independent Win32 test queue");
+                var prior=mgr.Current;
+                var clock=Stopwatch.StartNew();
+                bool switched=mgr.TrySwitch(parent,guest,70,false);
+                clock.Stop();
+                Log("busy window UI probe ms "+clock.ElapsedMilliseconds);
+                Test(!switched&&mgr.Current==prior&&clock.ElapsedMilliseconds<350,"busy window leaves current page in place without a long wait");
+                Test(Native.Dock.CheckBusyJoin(parent,guest),"busy during alignment cannot show or activate a partial dock");
+                var retry=Rail.RetryBusy(()=>!Native.Stuck(guest.H,700),()=>mgr.Current==prior);
+                Test(mgr.TrySwitch(parent,next,70,false)&&mgr.Current==next.H&&next.H!=prior,"new selection succeeds while previous guest is blocked");
+                resume.Set();
+                Test(retry.Wait(2000)&&!retry.Result&&!Native.Stuck(guest.H,700),"recovered guest cannot displace a newer selection");
+            }finally{resume.Set();stop.Set();worker.Join();}
+        }
+    }
     static void Simulate(){
         int right=0;
         var mgr=new Native.Layout(null,()=>right);
@@ -82,6 +118,9 @@ internal static class Check {
             // Windows has already activated the frame. Use hidden windows
             // to exercise the real z-order without changing desktop focus.
             var guest=wins[0].H;var cover=wins[1].H;
+            Test(Rail.OwnsFocus(parent,parent,wins[0],wins[1])&&Rail.OwnsFocus(guest,parent,wins[0],wins[1])&&
+                Rail.OwnsFocus(cover,parent,wins[0],wins[1])&&!Rail.OwnsFocus(wins[2].H,parent,wins[0],wins[1])&&
+                !Rail.OwnsFocus(IntPtr.Zero,parent,wins[0],wins[1]),"delayed switch respects an unrelated foreground window");
             Test(Native.Layout.OnReturn(parent,guest,cover,cover)==Native.Layout.ReturnAction.Select,
                 "reactivated managed window follows its actual page");
             Test(Native.Layout.OnReturn(parent,guest,cover,parent)==Native.Layout.ReturnAction.Hide&&
@@ -97,20 +136,34 @@ internal static class Check {
             Test(!Native.Dock.CanSwap(parent,IntPtr.Zero),"ignore a missing guest during activation");
             Test(Native.Dock.CheckClipRecovery(guest),"restore the clip an app replaced, without fighting over it forever");
             Test(Native.Dock.CheckTipMask(guest),"Codex real window region hides controls, reveals tip and restores the cut");
+            var frame=CreateWindowEx(0x08000080,"STATIC","Dock Test",0x00CF0000,-30000,-30000,1180,760,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+            try{
+                foreach(var name in new[]{"Codex","Muse"}){
+                    var h=CreateWindowEx(0x08000080,"STATIC","Dock Guest",0x00CF0000,-30000,-30000,640,490,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+                    try{
+                        Native.Cloak(h,true);
+                        Test(Native.Dock.CheckSwitchCycle(frame,h,name),name+" offscreen dock: park, stage, cancel, reselect, restore clip and both edges");
+                    }finally{DestroyWindow(h);}
+                }
+            }finally{DestroyWindow(frame);}
             var orphan=CreateWindowEx(0x80,"STATIC","Guard Test",0x00CF0000,-6000,-6000,640,490,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
-            try{Test(Native.Guard.Check(orphan,"guard-test.txt"),"windows left by a killed frame are shown whole again, once, by the right guard");}finally{DestroyWindow(orphan);}
+            try{
+                Test(Native.Guard.CheckPortable(orphan),"fresh recovery directory, locked file, quit handoff, restore-only survivors and stale handles");
+                Test(Native.Guard.Check(orphan,"guard-test.txt"),"windows left by a killed frame are shown whole again, once, by the right guard");
+            }finally{DestroyWindow(orphan);}
             var bits=wins.Select(w=>Native.Style(w.H)).ToArray();var init=wins.Select(w=>Native.Read(w.H).normal).ToArray();
             foreach(var t in wins){
-                mgr.Switch(parent,t,70,false);
+                if(!mgr.TrySwitch(parent,t,70,false))throw new Exception("test guest busy");
                 Test(Native.GetParent(Native.GetParent(t.H))==parent&&(Native.Style(t.H)&0x40cf0000)==0x40000000&&(Native.ExStyle(t.H)&0x40000)==0,"child without system chrome or taskbar");
             }
             Test(mgr.Current==wins.Last().H,"only requested child is selected");
             mgr.CancelPrime();
             Test(mgr.Current==wins.Last().H,"cancel keeps visible page");
+            CheckSlowWindow(mgr,parent,wins[0]);
             var sw=Stopwatch.StartNew();
-            for(int i=0;i<200;i++)mgr.Switch(parent,wins[i%wins.Count],70,false);
+            for(int i=0;i<200;i++)if(!mgr.TrySwitch(parent,wins[i%wins.Count],70,false))throw new Exception("local switch failed");
             Log("200 local switches ms "+sw.ElapsedMilliseconds);
-            var item=wins.Last();mgr.Switch(parent,item,70,false);Native.Box a,b;
+            var item=wins.Last();mgr.TrySwitch(parent,item,70,false);Native.Box a,b;
             Test(mgr.Current==item.H&&wins.Count(t=>(Native.Style(Native.GetParent(t.H))&0x10000000)!=0)==1,"one slot after 200 rapid switches");
             Native.GetWindowRect(item.H,out a);
             Native.SetWindowPos(parent,IntPtr.Zero,80,61,1280,790,0x214);
@@ -239,11 +292,20 @@ internal static class Check {
     static async Task CheckSwitchTiming(){
         var none=CancellationToken.None;
         int probes=0;
+        var gate=new TaskCompletionSource<bool>();
+        var slow=Rail.RetryBusy(()=>gate.Task.Result,()=>false);
+        Test(!slow.IsCompleted,"busy probe leaves dispatcher available");
+        gate.SetResult(true);
+        Test(!await slow,"late response cannot reclaim focus after switching away");
+        Test(await Rail.RetryBusy(()=>true,()=>true),"responsive retry can finish selection");
+        Test(!await Rail.RetryBusy(()=>false,()=>true),"busy timeout skips selection");
         var early=Rail.WaitForPage(1,delegate{probes++;return Task.FromResult(false);},none);
         await early;
         Test(probes==1,"first composed frame completes preparation without more probes");
         probes=0;
-        await Rail.WaitForPage(1,delegate{probes++;return Task.FromResult(true);},none);
+        var clock=Stopwatch.StartNew();
+        await Rail.WaitForPage(15,delegate{probes++;return Task.FromResult(true);},none);
+        Log("white page preparation ms "+clock.ElapsedMilliseconds+" samples "+probes);
         Test(probes<=2,"a white theme cannot trigger an endless resample");
         var stuck=new TaskCompletionSource<bool>();
         var timeout=Rail.WaitForPage(1,()=>stuck.Task,none);
@@ -267,6 +329,15 @@ internal static class Check {
         File.WriteAllText("check.log","",Encoding.UTF8);
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         Task.Run((Func<Task>)CheckSwitchTiming).GetAwaiter().GetResult();
+        Test(Rail.CheckLaunchTracking(),"launch tracking rejects stale lookups and respects tray, minimize and foreground ownership");
+        Test(Rail.CheckQuit(),"quit checks the current attached set and flags missing, failed and timed-out scans");
+        Test(Native.Layout.CheckStow(),"second windows, dialogs and resurfaced docks leave and return with the frame");
+        Test(Native.Layout.CheckRefusal(),"a shaped window is refused without showing or activating it");
+        Test(Native.Layout.CheckActivePage(),"the page in view is hidden again if it resurfaces while the frame is away");
+        Test(Native.Layout.CheckQuietTuck(),"a maximized window is taken over without showing or restoring it");
+        Test(Feed.CheckLatestRows(),"latest row per app plus running ones, past helper sessions, with names");
+        Test(Feed.CheckLogTimes(),"order and age from log rows, long tasks block quitting, resumed chats once, open logs current, helpers left out");
+        Test(Feed.CheckQuitScan(),"quit detects a running sixth session without a title and reports a locked record");
         Log("visible platforms: "+string.Join(",",Native.List(false).Select(t=>t.App)));
         Log("area: "+Native.Work(Native.GetForegroundWindow()));
         string[] ids={"ChatGPT","Antigravity","Claude","Muse.Root","WorkBuddy-app","Obsidian"};
@@ -350,8 +421,8 @@ internal static class Check {
         Log("sessions with completion markers: "+string.Join(",",Feed.CheckSamples()));
         Test(Rail.FolderStart(@"G:\work").FileName==@"G:\work\"&&Rail.FolderStart(@"G:\").FileName==@"G:\",
             "opening a folder never resolves to a sibling program");
-        Test(Feed.CheckRedaction(),"hide spoken passwords and grouped numbers, keep dates and sizes");
-        Test(Feed.VerifyCompletions(),"ignore old, partial and tool records, detect new replies once");
+        Test(Feed.CheckRedaction(),"hide quoted and spoken passwords, full keys and grouped numbers, keep dates and sizes");
+        Test(Feed.VerifyCompletions(),"ignore history and tool records, detect each reply once across startup and split UTF-8 rows");
         var oldWindow=new Target{H=(IntPtr)5,App="ChatGPT",Caption="before"};
         var liveWindow=new Target{H=(IntPtr)5,App="ChatGPT",Caption="now"};
         var secondWindow=new Target{H=(IntPtr)6,App="ChatGPT",Caption="now"};
@@ -411,7 +482,10 @@ internal static class Check {
         Log("closed");
         var feed=new Feed();var sw=Stopwatch.StartNew();
         foreach(var x in feed.Scan())Log("local app #"+x.App+" "+x.State+" title chars="+x.Title.Length+" text chars="+x.Text.Length);
-        Log("scan ms="+sw.ElapsedMilliseconds);sw.Restart();feed.Scan();Log("repeat ms="+sw.ElapsedMilliseconds);
+        Log("scan ms="+sw.ElapsedMilliseconds);sw.Restart();
+        Test(feed.Scan(includeClaude:false).Select(x=>x.App).Distinct().OrderBy(i=>i).SequenceEqual(new[]{0,1,3,4}),
+            "sidebar skips Claude while quit checks retain the full feed");
+        Log("repeat ms="+sw.ElapsedMilliseconds);
         Log("DONE");
     }
 }

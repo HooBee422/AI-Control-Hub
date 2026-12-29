@@ -59,7 +59,7 @@ internal sealed partial class Feed {
         a.Text=device?"Muse · 本机设备任务":"Muse · 本机代理任务";
         return a;
     }
-    Activity Muse(){
+    Activity Muse(ISet<int> unreadable){
         var items=new List<Activity>();
         foreach(bool device in new[]{false,true}){
             var root=Path.Combine(home,device?"MuseDirectDevice":"MuseAgentBridge");
@@ -70,7 +70,8 @@ internal sealed partial class Feed {
                 if(f==null||DateTime.Now-f.LastWriteTime>TimeSpan.FromDays(7))continue;
                 if(bucket!="outbox"&&File.Exists(Path.Combine(root,"outbox",Path.GetFileNameWithoutExtension(f.Name)+".result.json")))continue;
                 items.Add(MuseEvent(device,bucket,Header(f),f.LastWriteTime));
-            }catch(IOException){}catch(UnauthorizedAccessException){}
+            }catch(IOException){if(unreadable!=null)unreadable.Add(3);}
+             catch(UnauthorizedAccessException){if(unreadable!=null)unreadable.Add(3);}
         }
         var item=items.OrderByDescending(a=>a.Running).ThenByDescending(a=>a.Time).FirstOrDefault();
         if(item!=null)return item;

@@ -201,9 +201,7 @@ internal sealed partial class Rail : Window {
         FitFolders();ApplyWidth();QueueResize();
     }
     void ToggleFolders(){
-        bool close=!FoldersSmall;
-        folderFolded=close&&!(plannedLeft>0&&manualPane==OpenPane.Folders);
-        manualPane=close?OpenPane.None:OpenPane.Folders;
+        folderFolded=TogglePane(OpenPane.Folders,!FoldersSmall);
         ResizeFolders();SaveFolders();
     }
     static UIElement FolderMark(bool drive){
@@ -285,14 +283,13 @@ internal sealed partial class Rail : Window {
             }catch(Exception){Notice("未能打开 Codex 项目，请检查本机 Codex 是否可用");return false;}
         };
         var target=Find(0);
+        if(!CanSelectAfterWait(target))return;
         if(target!=null&&target.Platform==0&&Native.Supported(target)){
             Switch(0,()=>open());
         }else{
             // A protocol launch can also start Codex. Do not issue a second
             // generic launch, which could replace the project-scoped draft.
-            if(open()&&target==null){
-                waiting=0;until=DateTime.Now.AddSeconds(25);WatchLaunch();
-            }
+            if(open()&&target==null)TrackLaunch(0);
         }
     }
     void UpdateFavorites(){
@@ -358,7 +355,7 @@ internal sealed partial class Rail : Window {
         int before=favorites.Count;
         foreach(var p in paths)AddPlace(favorites,p.Name,p.Dir);
         if(before==favorites.Count){Notice("请选取尚未添加的文件夹");return;}
-        if(FoldersSmall){folderFolded=false;manualPane=OpenPane.Folders;ResizeFolders();}
+        if(FoldersSmall){RequestPane(OpenPane.Folders);folderFolded=false;ResizeFolders();}
         UpdateFavorites();directoryScroll.ScrollToTop();
     }
     sealed class PickerOwner:Forms.IWin32Window {
@@ -401,6 +398,7 @@ internal sealed partial class Rail : Window {
     }
     sealed class FolderBranch:StackPanel {
         internal Action Refresh,Cancel;
+        internal readonly StackPanel Nested=new StackPanel{Visibility=Visibility.Collapsed};
     }
     static void ClearBranches(StackPanel area){
         foreach(var node in area.Children.OfType<FolderBranch>())node.Cancel();
@@ -409,25 +407,48 @@ internal sealed partial class Rail : Window {
     void RenderChildren(StackPanel area,List<Place> items,int level,int start,bool drives=false){
         // Refresh only the branches the user has already expanded. Keep the
         // previous page visible until its replacement is ready.
-        var reuse=new Dictionary<string,FolderBranch>(StringComparer.OrdinalIgnoreCase);
+        int end=start;
         if(start==0){
+            var reuse=new Dictionary<string,FolderBranch>(StringComparer.OrdinalIgnoreCase);
             foreach(var node in area.Children.OfType<FolderBranch>())reuse[((Place)node.Tag).Dir]=node;
+            var previous=area.Children.OfType<Button>().FirstOrDefault();
+            int loaded=previous==null?Math.Max(1,(reuse.Count+39)/40)*40:(int)previous.Tag;
+            end=drives?items.Count:Math.Min(items.Count,loaded);
             area.Children.Clear();
+            // Insertions can push expanded folders past the page boundary.
+            // Keep just those branches, without creating all intervening rows.
+            int expanded=0;
+            for(int i=0;i<items.Count;i++){
+                if(i==end)expanded=reuse.Values.Count(n=>n.Nested.Visibility==Visibility.Visible);
+                if(i>=end&&expanded==0)break;
+                var item=items[i];
+                FolderBranch node;
+                bool same=reuse.TryGetValue(item.Dir,out node)&&((Place)node.Tag).Name==item.Name;
+                if(i>=end){
+                    if(!same||node.Nested.Visibility!=Visibility.Visible)continue;
+                    expanded--;
+                }
+                if(same){
+                    reuse.Remove(item.Dir);area.Children.Add(node);node.Refresh();
+                }else area.Children.Add(FolderNode(item,level,false));
+            }
+            foreach(var removed in reuse.Values)removed.Cancel();
+        }else{
+            // Fill the gaps in sort order. An expanded branch kept above
+            // is already rendered and does not consume another page slot.
+            for(int added=0;end<items.Count&&added<40;end++){
+                if(end<area.Children.Count&&string.Equals(((Place)((FolderBranch)area.Children[end]).Tag).Dir,
+                    items[end].Dir,StringComparison.OrdinalIgnoreCase))continue;
+                area.Children.Insert(end,FolderNode(items[end],level,false));added++;
+            }
         }
-        int end=drives?items.Count:Math.Min(items.Count,start+Math.Max(1,(reuse.Count+39)/40)*40);
-        for(int i=start;i<end;i++){
-            var item=items[i];
-            FolderBranch node;
-            if(reuse.TryGetValue(item.Dir,out node)&&((Place)node.Tag).Name==item.Name){
-                reuse.Remove(item.Dir);area.Children.Add(node);node.Refresh();
-            }else area.Children.Add(FolderNode(item,level,false));
-        }
-        foreach(var removed in reuse.Values)removed.Cancel();
-        if(end<items.Count){
+        if(area.Children.Count<items.Count){
             Button more=null;
-            more=Clicker(Text("显示更多  ·  还有 "+(items.Count-end)+" 项",12,Blue,false),"继续显示文件夹",delegate{
+            more=Clicker(Text("显示更多  ·  还有 "+(items.Count-area.Children.Count)+" 项",12,Blue,false),"继续显示文件夹",delegate{
+                if(!area.Children.Contains(more))return;
                 area.Children.Remove(more);RenderChildren(area,items,level,end);
             },new Thickness(24,7,4,7));
+            more.Tag=end;
             area.Children.Add(more);
         }
     }
@@ -437,7 +458,7 @@ internal sealed partial class Rail : Window {
     FolderBranch FolderNode(Place place,int level,bool pinned){
         var group=new FolderBranch{Tag=place};
         var row=new DockPanel{Height=33,Margin=new Thickness(Math.Min(4,level)*11,0,0,0)};
-        var nested=new StackPanel{Visibility=Visibility.Collapsed};
+        var nested=group.Nested;
         var arrow=Glyph("\uE76C","#7A8695",10);
         arrow.HorizontalAlignment=HorizontalAlignment.Center;
         CancellationTokenSource pending=null;
@@ -672,8 +693,9 @@ internal sealed partial class Rail : Window {
         if(Math.Abs(folderRequested-folderStartWidth)<2){
             folderPreferred=folderBefore;folderFolded=folderWasFolded;manualPane=dragStartPane;
         }else{
-            folderFolded=folderRequested<(FoldersSmall?112:94);
-            manualPane=folderFolded?OpenPane.None:OpenPane.Folders;
+            bool fold=folderRequested<(FoldersSmall?112:94);
+            RequestPane(fold?OpenPane.None:OpenPane.Folders);
+            folderFolded=fold;
             int limit=FolderLimit(((FrameworkElement)Content).ActualWidth,rail.Width);
             folderPreferred=folderFolded?folderBefore:(int)Math.Round(Math.Max(MinFolders,Math.Min(limit,folderRequested)));
         }
@@ -706,7 +728,7 @@ internal sealed partial class Rail : Window {
         grip.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
             if(preview||closing||sizeMove||sizingRail||folderSizing||held!=null)return;
             CancelPage();e.Handled=true;
-            if(e.ClickCount==2){folderPreferred=StandardFolders;folderFolded=false;manualPane=OpenPane.Folders;ResizeFolders();SaveFolders();return;}
+            if(e.ClickCount==2){RequestPane(OpenPane.Folders);folderPreferred=StandardFolders;folderFolded=false;ResizeFolders();SaveFolders();return;}
             double start=e.GetPosition(this).X;
             if(!grip.CaptureMouse())return;
             StartFolderDrag(start);line.Background=B("#2674CE");ToolTipService.SetIsEnabled(grip,false);
@@ -784,6 +806,27 @@ internal sealed partial class Rail : Window {
             w.RenderChildren(level,rows,1,0);
             check(level.Children.Count==42&&level.Children[40]==last&&((FrameworkElement)level.Children[41]).Tag==rows[41],
                 "manual refresh preserves loaded pages and reflects changed children");
+            var boundary=new StackPanel();
+            w.RenderChildren(boundary,rows,1,0);
+            var expanded=(FolderBranch)boundary.Children[39];
+            int refreshed=0,cancelled=0;
+            expanded.Nested.Visibility=Visibility.Visible;
+            expanded.Refresh=delegate{refreshed++;};
+            expanded.Cancel=delegate{cancelled++;};
+            rows.Insert(0,new Place("First",@"G:\first"));
+            w.RenderChildren(boundary,rows,1,0);
+            check(boundary.Children.Count==42&&boundary.Children[40]==expanded&&refreshed==1&&cancelled==0,
+                "an expanded last row survives insertion across the page boundary");
+            rows.InsertRange(0,Enumerable.Range(0,200).Select(i=>new Place("Added "+i,@"G:\added"+i)));
+            w.RenderChildren(boundary,rows,1,0);w.RenderChildren(boundary,rows,1,0);
+            check(boundary.Children.Count==42&&boundary.Children[40]==expanded&&refreshed==3&&cancelled==0,
+                "refresh keeps distant expanded folders without rendering intervening pages");
+            rows.RemoveRange(0,200);
+            w.RenderChildren(boundary,rows,1,0);
+            ((Button)boundary.Children[41]).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            check(boundary.Children.Count==43&&boundary.Children[40]==expanded&&cancelled==0&&
+                boundary.Children.OfType<FolderBranch>().Select(n=>((Place)n.Tag).Dir).SequenceEqual(rows.Select(p=>p.Dir)),
+                "show more merges retained folders in order without duplicates");
             bool stopped=false;
             try{ChildrenOf("invalid",new CancellationToken(true));}catch(OperationCanceledException){stopped=true;}
             check(stopped,"a cancelled scan does not touch the directory");
@@ -829,6 +872,15 @@ internal sealed partial class Rail : Window {
             check(w.FoldersSmall&&!w.folderFolded&&w.Slim&&!w.compact,"temporary folder toggle preserves both preferences");
             arrange(1280);
             check(w.FolderWidth==226&&w.rail.Width==206&&!w.Slim&&!w.FoldersSmall,"wide Codex restores preferred sidebar sizes");
+            w.folderFolded=true;w.ShowWidth(206,true);
+            arrange(1025);
+            w.ToggleFolders();w.ToggleFolders();
+            check(w.folderFolded&&w.compact,"narrow folder toggle preserves an explicit compact preference");
+            w.ToggleWidth();w.ToggleWidth();
+            arrange(1280);
+            check(w.folderFolded&&w.compact&&w.FoldersSmall&&w.Slim,
+                "both explicitly folded rails stay folded after reopening and widening");
+            w.folderFolded=false;w.ShowWidth(206,false);
             // The reported window: 1505 px at 125 percent, left rail dragged to 301.
             w.preferredWidth=301;
             bool uniform=true;

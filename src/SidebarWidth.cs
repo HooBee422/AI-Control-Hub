@@ -20,17 +20,32 @@ internal sealed partial class Rail {
     bool Slim { get {return compact||autoNarrow;} }
     bool FoldersSmall { get {return folderFolded||autoFoldFolders;} }
     enum OpenPane { None, Apps, Folders }
-    OpenPane manualPane,dragStartPane;
+    struct PaneRequest {
+        internal OpenPane Pane;
+        internal bool WasFolded;
+    }
+    PaneRequest manualPane,dragStartPane;
+    void RequestPane(OpenPane pane){
+        if(manualPane.Pane==pane)return;
+        manualPane=new PaneRequest{Pane=pane,WasFolded=pane==OpenPane.Apps?compact:folderFolded};
+    }
+    bool TogglePane(OpenPane pane,bool close){
+        // A narrow window can hide a pane even when its saved mode is wide.
+        // Closing it again must restore whichever mode the user actually had.
+        bool temporary=plannedLeft>0&&manualPane.Pane==pane&&!manualPane.WasFolded;
+        RequestPane(close?OpenPane.None:pane);
+        return close&&!temporary;
+    }
     int plannedLeft;
     // A compact layout is temporary. Keep both saved preferences independent
     // of what is currently visible, including during an app switch.
     void FitRails(double room){
         int budget=(int)Math.Floor(room)-AppWorkspace;
         int leftMin=compact?NarrowWidth:MinExpanded,rightMin=folderFolded?FoldedFolders:MinFolders;
-        if(budget>=leftMin+rightMin||(manualPane==OpenPane.Apps&&budget>=leftMin+FoldedFolders))
-            manualPane=OpenPane.None;
-        bool appsOpen=manualPane==OpenPane.Apps&&!compact;
-        bool foldersOpen=manualPane==OpenPane.Folders&&!folderFolded;
+        if(budget>=leftMin+rightMin||(manualPane.Pane==OpenPane.Apps&&budget>=leftMin+FoldedFolders))
+            RequestPane(OpenPane.None);
+        bool appsOpen=manualPane.Pane==OpenPane.Apps&&!compact;
+        bool foldersOpen=manualPane.Pane==OpenPane.Folders&&!folderFolded;
         autoFoldFolders=!folderFolded&&!foldersOpen&&budget<leftMin+rightMin;
         rightMin=FoldersSmall?FoldedFolders:MinFolders;
         autoNarrow=!compact&&!appsOpen&&budget<leftMin+rightMin;
@@ -145,7 +160,7 @@ internal sealed partial class Rail {
             if(closing||preview||sizeMove||held!=null||sizingRail||folderSizing)return;
             e.Handled=true;CancelPage();
             if(e.ClickCount==2){
-                manualPane=OpenPane.Apps;
+                RequestPane(OpenPane.Apps);
                 ShowWidth(DefaultWidth,false);QueueResize();SaveWidth();return;
             }
             edgeStart=e.GetPosition(rail).X;
@@ -179,7 +194,7 @@ internal sealed partial class Rail {
         if(Math.Abs(requestedEdge-widthAtPress)<2){manualPane=dragStartPane;ShowWidth(previousWidth,wasNarrow);return;}
         // Hysteresis avoids rebuilding both rail modes on tiny mouse movements.
         bool narrow=requestedEdge<(Slim?108:96);
-        manualPane=narrow?OpenPane.None:OpenPane.Apps;
+        RequestPane(narrow?OpenPane.None:OpenPane.Apps);
         int width=narrow?previousWidth:(int)Math.Round(Math.Max(MinExpanded,Math.Min(RoomLimit,requestedEdge)));
         ShowWidth(width,narrow);
     }
@@ -195,10 +210,7 @@ internal sealed partial class Rail {
     }
     void ToggleWidth(){
         FinishWidth(false);CancelPage();
-        bool close=!Slim;
-        bool temporary=plannedLeft>0&&close&&manualPane==OpenPane.Apps;
-        manualPane=close?OpenPane.None:OpenPane.Apps;
-        ShowWidth(preferredWidth,close&&!temporary);SaveWidth();QueueResize();
+        ShowWidth(preferredWidth,TogglePane(OpenPane.Apps,!Slim));SaveWidth();QueueResize();
     }
 #if TEST
     internal static bool CheckWidth(){

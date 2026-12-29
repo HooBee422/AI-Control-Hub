@@ -169,11 +169,13 @@ internal sealed partial class Rail : Window {
         DpiChanged+=delegate{QueueResize();};
         StateChanged+=delegate{if(WindowState!=WindowState.Minimized)shownState=WindowState;FinishWidth(false);FinishFolderDrag(false);CancelPage();
             // The guest can close while the frame is being restored.
-            try{layout.Floating.HostState();}catch(InvalidOperationException e){Notice(e.Message);}
+            try{layout.Floating.HostState();if(WindowState==WindowState.Minimized)Gather();else layout.Unstow(hwnd);}catch(InvalidOperationException e){Notice(e.Message);}
             QueueResize();};
 
         Activated+=delegate{
             if(ready&&!closing&&layout.Floating.Active)QueueResize();
+            // Restored from the taskbar, so not through Bring.
+            if(tucked>=0)Dispatcher.BeginInvoke(new Action(ShowTucked));
         };
         if(Application.Current!=null)Application.Current.SessionEnding+=delegate{sessionEnding=true;};
         Closed+=delegate{RemoveTray();};
@@ -273,15 +275,16 @@ internal sealed partial class Rail : Window {
     async void RefreshAsync(bool initial){
         if(refreshing||closing)return;
         refreshing=true;
+        int request=launchVersion,page=pageVersion;
         try{
             var fresh=await Task.Run(()=>Native.List(false));
-            if(closing)return;
+            if(closing||request!=launchVersion)return;
             available=fresh;
-            if(initial&&currentApp==null&&waiting<0&&WindowState!=WindowState.Minimized){
+            if(initial&&page==pageVersion&&currentApp==null&&waiting<0){
                 int first=order.Where(k=>Find(k)!=null).DefaultIfEmpty(-1).First();
-                if(first>=0)Switch(first);
+                if(first>=0&&CanSelectAfterWait(Find(first)))Switch(first);
             }
-            AfterLaunch();
+            AfterLaunch();Adopt(fresh,false);
             string sig=Signature();if(sig!=lastSignature){lastSignature=sig;SyncLaunchers();}
         }catch(Exception ex){Notice(ex.Message);}
         finally{
@@ -293,13 +296,14 @@ internal sealed partial class Rail : Window {
     void Tick(object sender,EventArgs args){
         if(DateTime.Now>clearAt&&status.Text.Length>0)status.Text="";
         layout.Reap();FollowSurfaced();
+        if(IsVisible&&WindowState!=WindowState.Minimized)layout.Unstow(hwnd);
         if(layout.Late)QueueResize();
         // Also without a page: an app that left can come back by itself.
         ResumeExternalPage();
         if(!sizingRail&&!sizeMove&&pendingPage==null&&currentApp!=null&&WindowState!=WindowState.Minimized)
             layout.RecoverFocus(hwnd);
         inputPosition.Check();
-        if(!sizingRail&&!sizeMove&&!UsingFolders&&layout.Floating.Active&&layout.Floating.Live)try{layout.Floating.Tick();}catch(Exception e){Notice(e.Message);}
+        if(pendingPage==null&&held==null&&!sizingRail&&!sizeMove&&!UsingFolders&&layout.Floating.Active&&layout.Floating.Live)try{layout.Floating.Tick();}catch(Exception e){Notice(e.Message);}
         if(currentApp!=null&&!currentApp.Alive)ClearActive();
         if(currentApp!=null&&layout.Floating.Retreated){
             string left=names[selected];
@@ -308,8 +312,8 @@ internal sealed partial class Rail : Window {
         if(currentApp!=null&&WindowState!=WindowState.Minimized&&Native.GetForegroundWindow()==hwnd)try{layout.Resume(hwnd,LeftEdge);}catch{}
         if(!sizeMove&&!resize.IsEnabled&&WindowState!=WindowState.Minimized&&Native.LeftButtonUp())layout.CheckEmbedded();
         beat++;
-        if(waiting>=0||beat%12==0)RefreshAsync(false);
-        if(quitLater&&(waiting<0||DateTime.Now>=until)){End();return;}
+        if(Starting||beat%12==0)RefreshAsync(false);
+        if(quitLater){ContinueQuit();return;}
         if(beat%4==0)CheckCompletions();
         if(beat%8==0&&feed!=null){RefreshAges();Scan();}
     }
@@ -337,6 +341,23 @@ internal sealed partial class Rail : Window {
     int started=-1;
     bool Starting {get{return waiting>=0&&started==waiting;}}
     DateTime until;
+    // The app ID alone cannot distinguish an old A lookup from a new A
+    // lookup after the user selects A, B, A in quick succession.
+    int launchVersion;
+    int BeginLookup(int id){
+        waiting=id;started=-1;
+        return ++launchVersion;
+    }
+    bool LookingFor(int id,int request){
+        return !closing&&request==launchVersion&&waiting==id&&!Starting;
+    }
+    // A successful protocol launch needs the same tray/quit handling as
+    // a normal start, even if an earlier lookup is still in flight.
+    void TrackLaunch(int id){
+        launchVersion++;
+        waiting=started=id;until=DateTime.Now.AddSeconds(25);
+        SyncLaunchers();WatchLaunch();
+    }
     internal static ProcessStartInfo LaunchInfo(int id){
         string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string app=id==0?"OpenAI.Codex_2p2nqsd0c76g0!App":id==2?"Claude_pzs8sxrjxfjjc!Claude":id==3?"Facebook.Muse_8xx8rvfyw5nnt!App":null;
@@ -345,35 +366,31 @@ internal sealed partial class Rail : Window {
         return new ProcessStartInfo(file){UseShellExecute=true,WorkingDirectory=System.IO.Path.GetDirectoryName(file)};
     }
     void StartApp(int i){
-        if(waiting==i&&DateTime.Now<until){Notice("正在打开 "+names[i]);return;}
-        waiting=-1;
         try{
             var start=LaunchInfo(i);
             if(!System.IO.File.Exists(start.FileName))throw new InvalidOperationException();
             using(var app=Process.Start(start)){}
-            waiting=started=i;until=DateTime.Now.AddSeconds(25);
-            Notice("正在打开 "+names[i]);PaintApps();WatchLaunch();
+            TrackLaunch(i);Notice("正在打开 "+names[i]);
         }catch{Notice("启动失败，请右键选择窗口");}
     }
     // A new window should move into place at once, not on the next tick.
     bool watchingLaunch;
     async void WatchLaunch(){
-        if(watchingLaunch)return;
+        if(watchingLaunch||preview)return;
         watchingLaunch=true;
-        try{while(waiting>=0&&!closing){await Task.Delay(200);RefreshAsync(false);}}
+        try{while(Starting&&!closing){await Task.Delay(200);if(Starting)RefreshAsync(false);}}
         finally{watchingLaunch=false;}
     }
     void AfterLaunch(){
+        if(!Starting)return;
         int id=waiting;
-        if(id<0)return;
         var t=Find(id);
-        if(t!=null&&!IsVisible){
+        if(t!=null&&(!IsVisible||WindowState==WindowState.Minimized)){
             // The frame was closed meanwhile. Keep the new window inside.
             if(!Tuck(id,t)&&DateTime.Now>=until)waiting=-1;
         }else if(t!=null){
             waiting=-1;Notice("");
-            var fg=Native.GetForegroundWindow();
-            if(WindowState!=WindowState.Minimized && (fg==t.H||fg==hwnd||id==3||id==4||id==5))Switch(id);
+            if(CanSelectAfterWait(t,true))Switch(id);
             else PaintApps();
         }else if(DateTime.Now>=until){
             waiting=-1;PaintApps();Notice("未找到窗口，右键可手动选择");
@@ -397,7 +414,7 @@ internal sealed partial class Rail : Window {
                 if(await Task.WhenAny(sample,deadline)!=sample||stop.IsCancellationRequested||!await sample)return;
                 if(attempt==0)await Task.WhenAny(Task.Delay(12,stop),deadline);
             }
-            await deadline;
+            // Two white samples may simply be a light theme.
         }catch(OperationCanceledException){}
     }
     void CancelPage(){
@@ -407,7 +424,7 @@ internal sealed partial class Rail : Window {
         layout.CancelPrime();
     }
     void PreparePage(Target t){
-        if(pendingPage!=null&&t!=null&&pendingPage.H==t.H)return;
+        if(pendingPage!=null&&t!=null&&pendingPage.H==t.H&&pendingPage.Pid==t.Pid)return;
         CancelPage();
         if(t==null||currentApp==null||closing||preview||sizeMove||WindowState==WindowState.Minimized)return;
         try{
@@ -438,28 +455,54 @@ internal sealed partial class Rail : Window {
         };
     }
 
+    internal static bool OwnsFocus(IntPtr fg,IntPtr host,Target current,Target next){
+        return fg!=IntPtr.Zero&&(fg==host||(next!=null&&fg==next.H)||(current!=null&&fg==current.H&&current.Alive));
+    }
+    static bool CanSelectAfterWait(bool visible,WindowState state,IntPtr fg,IntPtr host,Target current,Target next,bool launched=false){
+        return visible&&state!=WindowState.Minimized&&
+            (OwnsFocus(fg,host,current,next)||(launched&&next!=null&&Native.Same(fg,next.Pid)));
+    }
+    bool CanSelectAfterWait(Target next,bool launched=false){
+        return CanSelectAfterWait(IsVisible,WindowState,Native.GetForegroundWindow(),hwnd,currentApp,next,launched);
+    }
+    internal static async Task<bool> RetryBusy(Func<bool> ready,Func<bool> stillWanted){
+        bool responded=await Task.Run(ready);
+        return responded&&stillWanted();
+    }
     async void Switch(int i,Action onSelected=null) {
-        if(preview||closing)return;
+        if(preview||closing||!IsVisible||WindowState==WindowState.Minimized)return;
         var current=Find(i);
         PreparePage(current);int version=++pageVersion;
         if(current==null){
             if(waiting==i)return;
-            waiting=i;started=-1;until=DateTime.Now.AddSeconds(25);FindOrStart(i);return;
+            FindOrStart(i,BeginLookup(i));return;
         }
         int launching=waiting;waiting=-1;
         try{
-            if(WindowState==WindowState.Minimized)Bring();
             if(!Native.Supported(current)){
                 if(current.Platform==4&&Native.IsIconic(current.H)){
                     using(var instance=Process.Start(LaunchInfo(4))){}
                 }else Native.Standalone(current);
                 return;
             }
+            Func<bool> stillWanted=delegate{
+                return version==pageVersion&&!closing&&current.Alive&&CanSelectAfterWait(current);
+            };
             if(pageReady!=null){
                 await pageReady;
-                if(version!=pageVersion||closing||WindowState==WindowState.Minimized)return;
+                if(!stillWanted())return;
             }
-            layout.Switch(hwnd,current,LeftEdge,true);
+            if(!layout.TrySwitch(hwnd,current,LeftEdge,true)){
+                // A new guest can stall after capture but before alignment.
+                // Keep it reachable even if a later choice parks its window.
+                if(layout.Has(current.H))chosen[i]=current;
+                pendingPage=current;
+                bool ready=await RetryBusy(()=>current.Alive&&!Native.Stuck(current.H,700),stillWanted);
+                if(!ready||!layout.TrySwitch(hwnd,current,LeftEdge,true)){
+                    if(stillWanted())Notice("应用暂时忙，请重新选择");
+                    return;
+                }
+            }
             inputPosition.Watch(current);
             canvas.Background=B(i==2?"#FFFFFF":"#FAFAFA");
             int previous=selected;
@@ -477,23 +520,33 @@ internal sealed partial class Rail : Window {
         }catch(Exception ex){Notice(ex.Message);if(current.Alive&&!layout.Has(current.H)){if(current.Platform==4&&Native.IsIconic(current.H)){try{using(var instance=Process.Start(LaunchInfo(4))){} }catch{}}else Native.Standalone(current);}}
         finally{if(version==pageVersion)CancelPage();}
     }
-    async void FindOrStart(int i){
+    async void FindOrStart(int i,int request){
         try{
             // Starting an app that is still closing would only revive it.
-            for(var limit=DateTime.Now.AddSeconds(12);await Task.Run(()=>Native.Guard.AppClosing(i));){
-                if(closing||waiting!=i)return;
+            var limit=DateTime.Now.AddSeconds(12);
+            while(LookingFor(i,request)){
+                bool leaving=await Task.Run(()=>Native.Guard.AppClosing(i));
+                if(!LookingFor(i,request))return;
+                if(!leaving)break;
+                if(!CanSelectAfterWait(null)){waiting=-1;SyncLaunchers();Notice("");return;}
                 if(DateTime.Now>=limit){waiting=-1;PaintApps();Notice(names[i]+" 还没退出完，请稍后再点");return;}
                 Notice("正在等 "+names[i]+" 退出");
                 await Task.Delay(200);
             }
+            if(!LookingFor(i,request))return;
             var fresh=await Task.Run(()=>Native.List(false));
-            if(closing||waiting!=i)return;
+            if(!LookingFor(i,request))return;
             available=fresh;waiting=-1;
-            if(Find(i)!=null)Switch(i);else StartApp(i);
-        }catch(Exception e){waiting=-1;Notice(e.Message);}
+            var target=Find(i);
+            if(!CanSelectAfterWait(target)){SyncLaunchers();Notice("");return;}
+            if(target!=null)Switch(i);else StartApp(i);
+        }catch(Exception e){
+            if(!LookingFor(i,request))return;
+            waiting=-1;SyncLaunchers();Notice(e.Message);
+        }
     }
     void Help(){
-        MessageBox.Show(this,"点击应用即可接入或切换。按住左侧图标上下拖动可排序，松手后自动保存。拖到侧栏外松手可取消。六个应用都保留自己的窗口，自动贴合内容区。请从最上方标题栏拖动。Claude 默认使用桌面端。右键平台可换绑窗口，比如运行 Claude Code 的终端。绑定只在本次有效。\n\n拖动侧栏右边缘可调宽窄，双击恢复默认宽度。左上角可收起或展开，保留上次宽度。点关闭按钮会收到右下角托盘，里面的应用一起隐藏，点托盘图标可恢复。右键托盘图标选“退出”，会同时关闭本次接入过的应用，正在运行的任务也会停止。检测到任务还在运行时会先问你，但记录可能延迟，不保证每次都能发现。应用若询问是否保存，会把窗口显示出来等你处理。中控台意外关闭时，后台会自动把窗口还原。\n\n右侧点文件夹名称可直接打开，点箭头逐层展开。按 + 选择常用文件夹，也可以把文件夹或其快捷方式拖到右栏。右键可固定、移除或调整常用顺序。右键本机项目文件夹，选择“在此新建 Codex 聊天”，将用这个文件夹的绝对路径打开新聊天，不会自动发送消息。\n\n蓝点表示收到新回复或本机任务已完成，点击对应应用会清除蓝点。仅检测启动后的本机任务状态。Claude 不显示蓝点。Obsidian 不读取笔记，也不显示任务提醒。\n\n开启摘要后显示最近 7 天的本机记录，包括 Codex、反重力和 WorkBuddy，不显示 Claude Code。Muse 显示派发到这台电脑的任务，若没有，则只提示会话是否更新。点击条目切回应用，不能定位具体对话。\n\n有活动表示最近有新步骤，已回复表示出现了答复，两者都不能证明任务成功。记录可能延迟或不全。摘要可能包含私人信息，录屏前可关闭。隐藏后停止生成摘要，蓝点仍在本机检查新任务状态，不保存对话副本、不上传。","使用说明",MessageBoxButton.OK,MessageBoxImage.Information);
+        MessageBox.Show(this,"点击应用即可接入或切换。按住左侧图标上下拖动可排序，松手后自动保存。拖到侧栏外松手可取消。六个应用都保留自己的窗口，自动贴合内容区。请从最上方标题栏拖动。Claude 默认使用桌面端。右键平台可换绑窗口，比如运行 Claude Code 的终端。绑定只在本次有效。\n\n拖动侧栏右边缘可调宽窄，双击恢复默认宽度。左上角可收起或展开，保留上次宽度。六个应用已打开的窗口都会自动收进中控台，不用逐个点。最小化或点关闭按钮收到右下角托盘时，它们的所有窗口一起隐藏，点托盘图标可恢复。右键托盘图标选“退出”，会同时关闭本次接入过的应用，正在运行的任务也会停止。检测到任务还在运行时会先问你，但记录可能延迟，不保证每次都能发现。应用若询问是否保存，会把窗口显示出来等你处理。中控台意外关闭时，后台会自动把窗口还原。\n\n右侧点文件夹名称可直接打开，点箭头逐层展开。按 + 选择常用文件夹，也可以把文件夹或其快捷方式拖到右栏。右键可固定、移除或调整常用顺序。右键本机项目文件夹，选择“在此新建 Codex 聊天”，将用这个文件夹的绝对路径打开新聊天，不会自动发送消息。\n\n蓝点表示收到新回复或本机任务已完成，点击对应应用会清除蓝点。仅检测启动后的本机任务状态。Claude 不显示蓝点。Obsidian 不读取笔记，也不显示任务提醒。\n\n开启摘要后显示最近 7 天的本机记录，包括 Codex、反重力和 WorkBuddy，不显示 Claude Code。每个应用只显示最近一个对话，进行中的都会显示，并排在最上面。Muse 显示派发到这台电脑的任务，若没有，则只提示会话是否更新。点击条目切回应用，不能定位具体对话。\n\n有活动表示最近有新步骤，已回复表示出现了答复，两者都不能证明任务成功。记录可能延迟或不全。摘要可能包含私人信息，录屏前可关闭。隐藏后停止生成摘要，蓝点仍在本机检查新任务状态，不保存对话副本、不上传。","使用说明",MessageBoxButton.OK,MessageBoxImage.Information);
     }
     readonly Dictionary<TextBlock,Activity> ageLabels=new Dictionary<TextBlock,Activity>();
     void RefreshAges(){
@@ -531,7 +584,7 @@ internal sealed partial class Rail : Window {
         var src=feed;busy=true;if(records.Length==0)PaintTasks();
         try{
             // Claude Code runs in VS Code here, so its tasks are not listed.
-            var newItems=await Task.Run(()=>src.Scan().Where(a=>a.App!=2).ToArray());
+            var newItems=await Task.Run(()=>src.Scan(includeClaude:false));
             if(closing||src!=feed)return;
             scanFailed=false;
             var prior=records;
@@ -574,6 +627,30 @@ internal sealed partial class Rail : Window {
         PaintApps();PaintTasks();
     }
 #if TEST
+    internal static bool CheckLaunchTracking(){
+        var w=new Rail(true);
+        try{
+            int first=w.BeginLookup(0),other=w.BeginLookup(4),last=w.BeginLookup(0);
+            if(w.LookingFor(0,first)||w.LookingFor(4,other)||!w.LookingFor(0,last)||w.Starting)return false;
+            // A list refresh during a lookup must not complete a launch.
+            w.AfterLaunch();
+            if(!w.LookingFor(0,last))return false;
+            var now=DateTime.Now;
+            w.TrackLaunch(0);
+            if(w.LookingFor(0,last)||!w.Starting||w.waiting!=0||w.until<=now)return false;
+            w.waiting=-1;
+            if(w.Starting)return false;
+            w.TrackLaunch(4);
+            w.TrackLaunch(0);
+            if(!w.Starting||w.waiting!=0||w.started!=0)return false;
+            var host=new IntPtr(11);var next=new Target{H=new IntPtr(12)};
+            return CanSelectAfterWait(true,WindowState.Normal,host,host,null,null)&&
+                CanSelectAfterWait(true,WindowState.Maximized,next.H,host,null,next)&&
+                !CanSelectAfterWait(true,WindowState.Normal,new IntPtr(13),host,null,next)&&
+                !CanSelectAfterWait(true,WindowState.Minimized,next.H,host,null,next)&&
+                !CanSelectAfterWait(false,WindowState.Normal,host,host,null,null);
+        }finally{w.Close();}
+    }
     internal static bool CheckFeedRefresh(){
         var w=new Rail(true);
         try {
@@ -766,6 +843,7 @@ internal sealed partial class Rail : Window {
                 var text=Text(a.Text,12.5,Gray);text.TextWrapping=TextWrapping.NoWrap;text.MaxHeight=19;text.LineHeight=19;text.Margin=new Thickness(0,2,0,0);body.Children.Add(text);
             }
             var btn=Clicker(body,"切换到 "+names[a.App],delegate{Switch(a.App);},new Thickness(9,4,9,4));
+            PrepareOnPress(btn,a.App);
             btn.ToolTip=new TextBlock{Text=a.Title+(a.Text==""?"":"\n\n"+a.Text)+"\n\n点击切回应用窗口",TextWrapping=TextWrapping.Wrap,MaxWidth=330,FontSize=13};
             tasks.Children.Add(btn);var edge=Rule();edge.Margin=new Thickness(10,1,10,1);tasks.Children.Add(edge);
         }
@@ -776,6 +854,7 @@ internal sealed partial class Rail : Window {
         if(activity){unread[4]=true;
             feed=new Feed();records=new[]{
                 new Activity(0,DateTime.Now){Title="整理展厅方案的修改意见",State="进行中",Text="正在核对入口和灯光的改动。"},
+                new Activity(0,DateTime.Now.AddMinutes(-3)){Title="核对灯具清单",State="已回复",Text="清单已补齐，共 36 项。"},
                 new Activity(1,DateTime.Now.AddMinutes(-8)){Title="检查导出的宣传片",State="已回复",Text="片尾有两秒黑屏，需要重导。"},
                 new Activity(4,DateTime.Now.AddMinutes(-12)){Title="检查项目交付清单",State="已回复",Text="还有两份附件需要补齐。"},
                 new Activity(3,DateTime.Now.AddMinutes(-16)){Title="iPad 操作",State="已完成",Text="Muse · 本机设备任务"}

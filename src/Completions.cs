@@ -14,6 +14,7 @@ internal sealed partial class Feed {
         internal long Next,Size;
         internal DateTime Modified,Created;
         internal bool? Desktop;
+        internal bool CheckBoundary;
     }
     readonly Dictionary<string,Cursor> positions=new Dictionary<string,Cursor>(StringComparer.OrdinalIgnoreCase);
     readonly bool[] initialized=new bool[5];
@@ -36,6 +37,27 @@ internal sealed partial class Feed {
     static bool CodexSession(string meta){
         return !Regex.IsMatch(meta,@"""source""\s*:\s*\{\s*""subagent""")&&Regex.IsMatch(meta,@"""originator""\s*:\s*""Codex Desktop""|""source""\s*:\s*""vscode""",RegexOptions.IgnoreCase);
     }
+    const int MaxCompletionRow=1024*1024;
+    // Startup records only the file size. On the first append, recover the
+    // unfinished row, stopping at the first LF encountered going backwards.
+    static long LastRowStart(FileStream input,long boundary){
+        long floor=Math.Max(0,boundary-MaxCompletionRow-1);
+        var block=new byte[4096];
+        while(boundary>floor){
+            int count=(int)Math.Min(block.Length,boundary-floor);
+            boundary-=count;input.Position=boundary;
+            int read=0;
+            while(read<count){
+                int n=input.Read(block,read,count-read);
+                if(n==0)throw new EndOfStreamException();
+                read+=n;
+            }
+            int lf=Array.LastIndexOf(block,(byte)10,count-1,count);
+            if(lf>=0)return boundary+lf+1;
+        }
+        // With no LF in the bounded prefix, any truncated row is over the limit.
+        return floor;
+    }
     bool CheckNew(FileInfo f,int app,bool baseline){
         if(!f.Exists||(f.Attributes&FileAttributes.ReparsePoint)!=0)return false;
         string path=f.FullName;
@@ -45,6 +67,7 @@ internal sealed partial class Feed {
             positions[path]=cur;
             if(baseline||f.LastWriteTimeUtc<openedAt){
                 cur.Next=cur.Size=f.Length;cur.Modified=f.LastWriteTimeUtc;
+                cur.CheckBoundary=app!=3&&cur.Next>0;
                 return false;
             }
         }
@@ -62,15 +85,19 @@ internal sealed partial class Feed {
         using(var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
             long end=Math.Min(f.Length,input.Length);
             if(end<=cur.Next)return false;
-            if(app==0&&!cur.Desktop.HasValue){
-                byte[] header=new byte[4096];int got=input.Read(header,0,header.Length);
-                string meta=Encoding.UTF8.GetString(header,0,got).Split('\n')[0];
-                if(meta.Length==got&&got<header.Length)return false;
-                cur.Desktop=CodexSession(meta);
+            if(app<=1&&!cur.Desktop.HasValue){
+                byte[] header=new byte[4096];int got=input.Read(header,0,(int)Math.Min(end,header.Length));
+                int lf=Array.IndexOf(header,(byte)10,0,got);
+                // UTF-8 character counts cannot tell us if an LF was written.
+                if(lf<0&&got<header.Length)return false;
+                string meta=Encoding.UTF8.GetString(header,0,lf<0?got:lf);
+                cur.Desktop=app==0?CodexSession(meta):!HelperLog(meta);
                 if(cur.Desktop==false)return false;
             }
             const int limit=3145728;
-            long start=Math.Max(cur.Next,end-limit);
+            long start=cur.Next;
+            if(cur.CheckBoundary&&start>end-limit)start=LastRowStart(input,start);
+            start=Math.Max(start,end-limit);
             input.Position=start;
             byte[] data=new byte[(int)(end-start)];int n=0;
             while(n<data.Length){int got=input.Read(data,n,data.Length-n);if(got==0)break;n+=got;}
@@ -79,7 +106,7 @@ internal sealed partial class Feed {
             for(int i=0;i<n;i++){
                 if(data[i]!=10)continue;
                 int count=i-left;
-                if(count>1&&count<=1024*1024){
+                if(count>1&&count<=MaxCompletionRow){
                     string row=Encoding.UTF8.GetString(data,left,count);
                     if(row.IndexOf(key,StringComparison.Ordinal)>=0){
                         try{if(Completed(app,parser.Deserialize<J>(row)))result=true;}
@@ -88,6 +115,7 @@ internal sealed partial class Feed {
                 }
                 left=i+1;
             }
+            cur.CheckBoundary=false;
             cur.Next=start+left;cur.Modified=f.LastWriteTimeUtc;cur.Size=start+n;
             return result;
         }
@@ -112,7 +140,8 @@ internal sealed partial class Feed {
                         if(initialized[app]&&f.LastWriteTimeUtc<openedAt&&(!positions.TryGetValue(f.FullName,out existing)||existing.Size==f.Length))continue;
                         if(CheckNew(f,app,!initialized[app])){
                             DateTime now=DateTime.UtcNow;
-                            DateTime when=f.LastWriteTimeUtc<openedAt||f.LastWriteTimeUtc>now?now:f.LastWriteTimeUtc;
+                            DateTime when=LastEvent(f,app);
+                            if(when<openedAt||when>now)when=now;
                             if(when>changes[app])changes[app]=when;
                         }
                     }catch(IOException){}catch(UnauthorizedAccessException){}
@@ -156,6 +185,26 @@ internal sealed partial class Feed {
         // A damaged row must neither escape nor hide the reply after it.
         File.AppendAllText(path,answer.Replace("\"test\"","\"\\uZZZZ\"")+"\n"+answer+"\n");
         if(!src.CheckNew(new FileInfo(path),4,false)||src.CheckNew(new FileInfo(path),4,false))return false;
+        // The baseline falls inside a UTF-8 character, several blocks into
+        // a reply. Only the new row should alert, and only after its LF.
+        src=new Feed();
+        string log=answer+"\r\n"+answer.Replace("test",new string('x',4800)+"中文");
+        byte[] bytes=Encoding.UTF8.GetBytes(log);
+        int split=Encoding.UTF8.GetByteCount(log.Substring(0,log.IndexOf('中')))+1;
+        using(var output=File.Create(path))output.Write(bytes,0,split);
+        if(src.CheckNew(new FileInfo(path),4,true))return false;
+        using(var output=File.Open(path,FileMode.Append))output.Write(bytes,split,bytes.Length-split);
+        if(src.CheckNew(new FileInfo(path),4,false))return false;
+        File.AppendAllText(path,"\r\n");
+        if(!src.CheckNew(new FileInfo(path),4,false)||src.CheckNew(new FileInfo(path),4,false))return false;
+        // The identifying field can arrive after a non-ASCII project name.
+        src=new Feed();
+        File.WriteAllText(path,"");
+        if(src.CheckNew(new FileInfo(path),0,true))return false;
+        File.AppendAllText(path,"{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"中文项目\",");
+        if(src.CheckNew(new FileInfo(path),0,false))return false;
+        File.AppendAllText(path,"\"originator\":\"Codex Desktop\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+        if(!src.CheckNew(new FileInfo(path),0,false)||src.CheckNew(new FileInfo(path),0,false))return false;
         Func<int,string,bool> done=(app,json)=>Completed(app,src.parser.Deserialize<J>(json.Replace('\'','"')));
         return done(0,"{'type':'event_msg','payload':{'type':'task_complete'}}")
             &&!done(0,"{'type':'event_msg','payload':{'type':'turn_aborted'}}")

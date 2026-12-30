@@ -40,7 +40,11 @@ internal static partial class Native {
         void Mirror(ref IntPtr thumb,Box src){
             if(src.W<=0||src.H<=0){Drop(ref thumb);return;}
             if(thumb==IntPtr.Zero&&DwmRegisterThumbnail(host,Target.H,out thumb)!=0){thumb=IntPtr.Zero;return;}
-            var prop=new Thumb{flags=31,src=src,dst=new Box(src.L+left,src.T,src.R+left,src.B),opacity=255,client=1,show=1};
+            // Always counted from the outer window. Asking for the client area
+            // only is ignored for these windows, and the picture then sat as
+            // far to the right as their invisible border is wide.
+            var from=new Box(src.L+trimLeft,src.T+trimTop,src.R+trimLeft,src.B+trimTop);
+            var prop=new Thumb{flags=31,src=from,dst=new Box(src.L+left,src.T,src.R+left,src.B),opacity=255,client=0,show=1};
             if(DwmUpdateThumbnailProperties(thumb,ref prop)!=0)Drop(ref thumb);
         }
         void Backdrop(){

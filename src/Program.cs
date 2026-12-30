@@ -15,7 +15,7 @@ using J=System.Collections.Generic.Dictionary<string,object>;
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly:System.Reflection.AssemblyTitle("AI中控台")]
 [assembly:System.Reflection.AssemblyProduct("AI中控台")]
-[assembly:System.Reflection.AssemblyVersion("0.8.37.0")]
+[assembly:System.Reflection.AssemblyVersion("0.8.38.0")]
 namespace AIRail {
 internal static class Program {
     [STAThread]

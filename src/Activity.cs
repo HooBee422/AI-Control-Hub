@@ -11,10 +11,17 @@ namespace AIRail {
 internal sealed class Activity {
     public int App;
     public DateTime Time;
-    public string Title="",Text="",State="",Source="",Id="";
+    public string Title="",Text="",State="",Source="",Id="",Folder="";
     public bool Running {get {return State=="进行中"||State=="有活动"||State=="排队中";}}
     public string Tone {get{return Running?"#1470CC":(State=="已回复"||State=="已完成")?"#188467":State=="已中断"||State=="异常"||State=="失败"?"#B55A2E":"#757B84";}}
     public Activity(int app,DateTime time){ App=app;Time=time; }
+    // The apps' own links to one conversation. Antigravity has none, and a
+    // Muse row is a device job. The id is read from a file, so check it.
+    public string Link{get{
+        string root=App==0?"codex://threads/":App==4?"workbuddy://chat/":App==2&&Source==Feed.Editor?"vscode://anthropic.claude-code/open?session=":null;
+        Guid id;
+        return root!=null&&Guid.TryParseExact(Id,"D",out id)?root+id.ToString("D"):null;
+    }}
     public Activity Copy(){return (Activity)MemberwiseClone();}
     public string Age {
         get { if(Time==DateTime.MinValue)return "";var span=DateTime.Now-Time; if(span.TotalMinutes<1)return "刚刚";if(span.TotalMinutes<60)return Math.Floor(span.TotalMinutes)+" 分钟前";
@@ -34,7 +41,7 @@ internal sealed partial class Feed {
         if(Str(obj,"content")!="")return Str(obj,"content");
         var a=Val(obj,"content") as System.Collections.IEnumerable;
         if(a==null)return "";
-        return string.Join(" ",a.OfType<J>().Where(x=>new[]{"text","Text","input_text","output_text"}.Contains(Str(x,"type"))).Select(x=>Str(x,"text")).Where(s=>!s.StartsWith("# AGENTS.md")&&!s.StartsWith("<environment_context>")&&!s.StartsWith("<system-reminder>")).ToArray());
+        return string.Join(" ",a.OfType<J>().Where(x=>new[]{"text","Text","input_text","output_text"}.Contains(Str(x,"type"))).Select(x=>Str(x,"text")).Where(s=>!s.StartsWith("# AGENTS.md")&&!s.StartsWith("<environment_context>")&&!s.StartsWith("<system-reminder>")&&!s.StartsWith("<ide_")).ToArray());
     }
     const string Credential=@"(?i)(?:(?<![a-z])(?:password|passwd|pwd|token|secret|api[_-]?key|bearer)|密码|密钥|口令)[""'”’]?\s*(?:(?:is|是|为|[:=：])\s*)*";
     static string Clean(string s) {
@@ -110,21 +117,26 @@ internal sealed partial class Feed {
             if(type=="PLANNER_RESPONSE"&&Str(e,"status")=="ERROR"){a.State="异常";a.Text="";}
         }
         if(a.App==2){
-            if(Flag(e,"isSidechain")||Flag(e,"isMeta"))return;
+            if(Flag(e,"isSidechain")||Flag(e,"isMeta")||Flag(e,"isCompactSummary"))return;
             if(Str(e,"entrypoint")!="")a.Source=Str(e,"entrypoint");
             var msg=Obj(e,"message");
             if(type=="user"&&Val(e,"toolUseResult")==null&&Val(e,"sourceToolAssistantUUID")==null){
-                var s=Parts(msg).Trim();
+                var s=Regex.Replace(Parts(msg),@"</?pasted_content[^>]*>"," ").Trim();
                 if(s.StartsWith("[Request interrupted")){a.State="已中断";a.Text="";}
                 else if(s.Length>0&&!s.StartsWith("<"))Begin(a,s);
             }
             if(type=="last-prompt"&&a.Title=="")a.Title=Clean(Str(e,"lastPrompt"));
             if(type=="assistant"){
-                if(Str(msg,"stop_reason")=="end_turn"){
+                if(Flag(e,"isApiErrorMessage")){a.State="异常";a.Text="";}
+                else if(Str(msg,"stop_reason")=="end_turn"||Str(msg,"stop_reason")=="stop_sequence"){
                     var body=Parts(msg);
                     if(body.Length>0||a.State!="已回复")Reply(a,body);
                 } else {a.State="有活动";a.Text="";}
             }
+            // Opening or closing a conversation also writes to its log.
+            DateTime at;
+            if((type=="user"||type=="assistant")&&DateTime.TryParse(Str(e,"timestamp"),System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal|System.Globalization.DateTimeStyles.AssumeUniversal,out at))a.Time=at.ToLocalTime();
         }
     }
     static bool Relevant(int kind,string line){
@@ -206,12 +218,32 @@ internal sealed partial class Feed {
         if(k==1)return Logs(new DirectoryInfo(Path.Combine(home,".gemini","antigravity","brain")),@".system_generated\logs\transcript.jsonl");
         return Logs(new DirectoryInfo(Path.Combine(home,".claude","projects")),null);
     }
+    // Rows name the current folder, which can be a subfolder by then. Claude
+    // names the directory of its logs after the one it was started in.
+    string StartFolder(string rows,string project,bool top){
+        string first="";
+        foreach(Match m in Regex.Matches(rows,@"""cwd""\s*:\s*(""(?:[^""\\]|\\.){1,600}"")")){
+            string dir;
+            try{dir=parser.Deserialize<string>(m.Groups[1].Value);}catch(ArgumentException){continue;}
+            if(string.Equals(Regex.Replace(dir,"[^A-Za-z0-9]","-"),project,StringComparison.OrdinalIgnoreCase))return dir;
+            if(first=="")first=dir;
+        }
+        // Long names are shortened there. The first row is right as well.
+        return top?first:"";
+    }
     Activity Read(FileInfo file,int kind) {
         Saved last;cache.TryGetValue(file.FullName,out last);
         if(last!=null&&last.Stamp==file.LastWriteTimeUtc&&last.Bytes==file.Length)return last.Item;
         var a=new Activity(kind,file.LastWriteTime);
         using(var input=new FileStream(file.FullName,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
             long length=Math.Min(file.Length,input.Length);
+            if(kind==4||kind==2)a.Id=Path.GetFileNameWithoutExtension(file.Name);
+            if(kind==2&&last!=null&&last.Item!=null)a.Folder=last.Item.Folder;
+            else if(kind==2){
+                // The folder that the conversation was started in.
+                byte[] first=new byte[65536];int count=input.Read(first,0,first.Length);
+                a.Folder=StartFolder(Encoding.UTF8.GetString(first,0,count),file.Directory.Name,true);
+            }
             if(kind==1&&last==null){
                 byte[] first=new byte[1024];int count=input.Read(first,0,first.Length);
                 if(HelperLog(Encoding.UTF8.GetString(first,0,count).Split('\n')[0]))a.Source="helper";
@@ -229,14 +261,16 @@ internal sealed partial class Feed {
             bool incremental=last!=null&&last.Item!=null&&length>last.Bytes&&length-last.Bytes<cap;
             long start=incremental?last.Bytes:Math.Max(0,length-cap);
             if(last!=null&&last.Item!=null&&kind==1)a.Source=last.Item.Source;
-            if(incremental){a=last.Item.Copy();a.Time=file.LastWriteTime;}
+            if(incremental){a=last.Item.Copy();if(kind!=2)a.Time=file.LastWriteTime;}
             input.Position=start;
             byte[] tail=new byte[(int)(length-start)];int n=0;
             while(n<tail.Length){int got=input.Read(tail,n,tail.Length-n);if(got<=0)break;n+=got;}
             if(n==0)return null;
             int through=Array.LastIndexOf(tail,(byte)10,n-1,n)+1;
             if(through==0)return last==null?null:last.Item;
-            var rows=Encoding.UTF8.GetString(tail,0,through).Split('\n');
+            string part=Encoding.UTF8.GetString(tail,0,through);
+            if(kind==2&&a.Folder=="")a.Folder=StartFolder(part,file.Directory.Name,false);
+            var rows=part.Split('\n');
             DateTime? told=null;
             for(int i=(start>0&&!incremental)?1:0;i<rows.Length;i++){
                 try{
@@ -259,16 +293,19 @@ internal sealed partial class Feed {
     }
     // Apps that seem to be working, judged by the local records only. Claude
     // Code in an editor or a terminal does not end with the desktop app.
-    static bool BusyDesktop(Activity a){
-        return a.Running&&(a.App!=2||a.Source.IndexOf("desktop",StringComparison.OrdinalIgnoreCase)>=0);
+    // With editor, the tasks in VS Code count as well: it closes too.
+    internal const string Editor="claude-vscode";
+    static bool BusyDesktop(Activity a,bool editor){
+        return a.Running&&(a.App!=2||a.Source.IndexOf("desktop",StringComparison.OrdinalIgnoreCase)>=0||editor&&a.Source==Editor);
     }
-    internal static int[] Working(IEnumerable<Activity> items){
-        return items.Where(BusyDesktop).Select(a=>a.App).Distinct().ToArray();
+    internal static int[] Working(IEnumerable<Activity> items,bool editor=false){
+        return items.Where(a=>BusyDesktop(a,editor)).Select(a=>a.App).Distinct().ToArray();
     }
     // The sidebar can keep displaying partial results. A quit check also
     // needs to know which applications could not be checked reliably.
     internal sealed class QuitCheck {
         internal readonly int[] Apps;
+        internal bool Editor;
         internal readonly HashSet<int> Unreadable=new HashSet<int>();
         internal int[] Busy;
         internal QuitCheck(int[] apps){Apps=apps;}
@@ -299,6 +336,8 @@ internal sealed partial class Feed {
             return threadNames.TryGetValue(id,out name)?Clean(name):"";
         }catch(IOException){return "";}catch(UnauthorizedAccessException){return "";}
     }
+    // How many recent conversations to list for each app, set by the user.
+    internal int[] Rows;
     internal Activity[] Scan(bool includeClaude=true,QuitCheck check=null) {
         var items=new List<Activity>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unreadable=check==null?null:check.Unreadable;
@@ -306,36 +345,40 @@ internal sealed partial class Feed {
             if(check!=null&&!check.Apps.Contains(k))continue;
             if(k==2&&!includeClaude)continue;
             if(k==3){var muse=Muse(unreadable);if(muse!=null)items.Add(muse);continue;}
-            Activity latest=null;var shown=new HashSet<string>();
+            var recent=new List<Activity>();var shown=new HashSet<string>();
+            int want=Rows==null?1:Math.Max(1,Rows[k]);
             // Codex writes many helper sessions between real conversations.
             // The sidebar must look past them, so only its rows are counted.
             foreach(var log in Files(k).Select(x=>new{File=x,Time=LastEvent(x,k)}).OrderByDescending(x=>x.Time).Take(check==null?int.MaxValue:k==0?60:10)){
                 var f=log.File;var idle=DateTime.UtcNow-log.Time;
                 // Nothing further down can be at work or have a newer reply.
-                if(latest!=null&&idle>TimeSpan.FromMinutes(10)&&log.Time.ToLocalTime()<latest.Time)break;
+                if(recent.Count>=want&&idle>TimeSpan.FromMinutes(10)&&
+                    log.Time.ToLocalTime()<recent.OrderByDescending(a=>a.Time).ElementAt(want-1).Time)break;
                 if(idle>TimeSpan.FromDays(7))break;
                 if(check!=null&&k!=4&&idle>TimeSpan.FromMinutes(10))break;
                 seen.Add(f.FullName);
                 try{
                     var raw=Read(f,k);
                     if(raw==null||raw.State==""||(raw.Title==""&&raw.Text==""&&!(check!=null&&raw.Running)))continue;
+                    // Other programs run Claude Code in the background as well.
+                    if(k==2&&check==null&&raw.Source!=Editor)continue;
                     var a=raw.Copy();if(DateTime.Now-a.Time>TimeSpan.FromDays(7))continue;
                     if(a.Running&&DateTime.Now-a.Time>TimeSpan.FromMinutes(10))a.State="待核实";
                     if(check==null&&(a.Source=="helper"&&a.Title==""||a.Id!=""&&!shown.Add(a.Id)))continue;
                     if(a.Title==""&&k==0&&check==null)a.Title=ThreadName(a.Id);
                     if(a.Title=="")a.Title="最近对话";
                     if(check!=null){
-                        if(!BusyDesktop(a))continue;
+                        if(!BusyDesktop(a,check.Editor))continue;
                         items.Add(a);break;
                     }
-                    // One row per app, plus everything that is still at work.
-                    // Merely opening an old conversation is not a reply.
-                    if(a.Running)items.Add(a);
-                    if(latest==null||a.Time>latest.Time)latest=a;
+                    recent.Add(a);
                 }catch(IOException){if(unreadable!=null)unreadable.Add(k);}
                  catch(UnauthorizedAccessException){if(unreadable!=null)unreadable.Add(k);}
             }
-            if(latest!=null&&!latest.Running)items.Add(latest);
+            // The chosen number of rows, plus everything that is still at work.
+            // Merely opening an old conversation does not make it recent.
+            var latest=recent.OrderByDescending(a=>a.Time).Take(want).ToList();
+            items.AddRange(recent.Where(a=>a.Running||latest.Contains(a)));
         }catch{if(unreadable!=null)unreadable.Add(k);}
         foreach(var name in cache.Keys.Where(s=>!seen.Contains(s)).ToList())cache.Remove(name);
         foreach(var name in endings.Keys.Where(s=>!File.Exists(s)).ToList())endings.Remove(name);
@@ -407,6 +450,22 @@ internal sealed partial class Feed {
             Directory.Delete(root,true);
         }
     }
+    internal static bool CheckFolders(){
+        string home=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"G--only"),path=Path.Combine(home,"folders.jsonl");
+        try{
+            Directory.CreateDirectory(home);
+            string row="{\"type\":\"user\",\"entrypoint\":\"claude-vscode\",\"cwd\":\"G:\\\\NAME\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+            string filler="{\"type\":\"attachment\",\"x\":\""+new string('x',70000)+"\"}\n";
+            File.WriteAllText(path,row.Replace("NAME","first")+row.Replace("NAME","later"));
+            var feed=new Feed();
+            if(feed.Read(new FileInfo(path),2).Folder!="G:\\first")return false;
+            // So much at once that only the end is read again.
+            File.AppendAllText(path,string.Concat(Enumerable.Repeat(filler,50))+row.Replace("NAME","later"));
+            if(feed.Read(new FileInfo(path),2).Folder!="G:\\first")return false;
+            File.WriteAllText(path,filler+row.Replace("NAME","only\\\\scripts")+row.Replace("G:\\\\NAME","/g/only")+row.Replace("NAME","only"));
+            return new Feed().Read(new FileInfo(path),2).Folder=="G:\\only";
+        }finally{File.Delete(path);Directory.Delete(home);}
+    }
     internal static bool CheckLatestRows(){
         string previous=Environment.GetEnvironmentVariable("CODEX_HOME");
         string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"feed-"+Guid.NewGuid().ToString("N"));
@@ -438,6 +497,15 @@ internal sealed partial class Feed {
             // Work in progress is never dropped.
             save("busy",user+ask.Replace("NAME","busy"),25);
             if(titles(feed)!="busy进行中,first已回复")return false;
+            // Two rows: both stay after both have finished.
+            feed.Rows=new[]{2,1,1,1,1};
+            if(titles(feed)!="busy进行中,first已回复,second已回复")return false;
+            save("busy",user+ask.Replace("NAME","busy")+done,0);
+            if(titles(feed)!="busy已回复,first已回复")return false;
+            feed.Rows[0]=3;
+            if(titles(feed)!="busy已回复,first已回复,second已回复")return false;
+            feed.Rows[0]=1;
+            if(titles(feed)!="busy已回复")return false;
             // The only real conversation, untitled and behind all helpers.
             foreach(string name in new[]{"a","b","busy"})File.Delete(Path.Combine(day.FullName,"rollout-test-"+name+".jsonl"));
             return titles(feed)=="third已回复";

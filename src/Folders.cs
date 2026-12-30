@@ -178,7 +178,7 @@ internal sealed partial class Rail : Window {
             rows.AddRange(favorites.Select(p=>p.Name+"\t"+p.Dir));
             string tmp=PinFile+".tmp";
             File.WriteAllLines(tmp,rows,new UTF8Encoding(false));
-            if(File.Exists(PinFile))File.Replace(tmp,PinFile,null);else File.Move(tmp,PinFile);
+            Disk.Swap(tmp,PinFile);
         }catch(Exception){Notice("文件夹栏设置未能保存");}
     }
     static int FolderLimit(double room,double left){
@@ -275,22 +275,39 @@ internal sealed partial class Rail : Window {
         bool present=await Task.Run(()=>Directory.Exists(place.Dir));
         if(closing||ticket!=pageVersion||WindowState==WindowState.Minimized)return;
         if(!present){Notice("文件夹不存在或暂时无法访问");return;}
+        OpenLink(0,link,"已请求在 "+place.Name+" 新建 Codex 聊天","未能打开 Codex 项目，请检查本机 Codex 是否可用");
+    }
+    // Show the app first, then let it go to the page that the link names.
+    void OpenLink(int app,string link,string done,string failed){
         Func<bool> open=delegate{
             try{
                 using(var request=Process.Start(new ProcessStartInfo(link){UseShellExecute=true})){ }
-                Notice("已请求在 "+place.Name+" 新建 Codex 聊天");
+                Notice(done);
                 return true;
-            }catch(Exception){Notice("未能打开 Codex 项目，请检查本机 Codex 是否可用");return false;}
+            }catch(Exception){Notice(failed);return false;}
         };
-        var target=Find(0);
+        var target=Find(app);
         if(!CanSelectAfterWait(target))return;
-        if(target!=null&&target.Platform==0&&Native.Supported(target)){
-            Switch(0,()=>open());
+        if(target!=null&&target.Platform==app&&Native.Supported(target)){
+            Switch(app,()=>open());
         }else{
-            // A protocol launch can also start Codex. Do not issue a second
-            // generic launch, which could replace the project-scoped draft.
-            if(open()&&target==null)TrackLaunch(0);
+            // A protocol launch can also start the app. Do not issue a second
+            // generic launch, which could replace the page asked for.
+            if(open()&&target==null)TrackLaunch(app);
         }
+    }
+    async void OpenTask(Activity task){
+        if(task.App==Claude){OpenEditorTask(task);return;}
+        string link=task.Link;
+        if(link==null){Switch(task.App);return;}
+        if(Find(task.App)==null){
+            // An app that is still closing must not be revived by its link.
+            int ticket=pageVersion;
+            bool leaving=await Task.Run(()=>Native.Guard.AppClosing(task.App));
+            if(closing||ticket!=pageVersion)return;
+            if(leaving){Switch(task.App);return;}
+        }
+        OpenLink(task.App,link,"","未能打开这个对话，请在 "+names[task.App]+" 里查找");
     }
     void UpdateFavorites(){
         RenderPins();SaveFolders();
@@ -886,7 +903,7 @@ internal sealed partial class Rail : Window {
             bool uniform=true;
             foreach(int room in new[]{1025,1204,1480}){
                 double left=-1,right=-1;
-                for(int app=0;app<names.Length;app++){
+                for(int app=0;app<builtIn.Length;app++){
                     w.selected=app;w.currentApp=new Target{App=new[]{"Codex","Antigravity","Claude","Muse","WorkBuddy","Obsidian"}[app]};
                     arrange(room);
                     if(app==0){left=w.rail.Width;right=w.FolderWidth;}

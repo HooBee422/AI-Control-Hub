@@ -113,7 +113,7 @@ internal sealed partial class Rail {
         try{
             string path=WidthPath,tmp=path+".tmp";
             File.WriteAllText(tmp,preferredWidth.ToString(CultureInfo.InvariantCulture)+(compact?" compact":" wide"));
-            if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
+            Disk.Swap(tmp,path);
         }catch(IOException){Notice("宽度已调整，暂时无法保存");}
          catch(UnauthorizedAccessException){Notice("宽度已调整，项目目录不可写");}
     }

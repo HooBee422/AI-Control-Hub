@@ -20,8 +20,9 @@ internal sealed partial class Rail {
             using(var file=typeof(Rail).Assembly.GetManifestResourceStream("tray"))
                 icon=file==null?System.Drawing.SystemIcons.Application:(ownedIcon=new System.Drawing.Icon(file,Forms.SystemInformation.SmallIconSize));
             var open=new Forms.MenuItem("打开中控台",delegate{Bring();}){DefaultItem=true};
-            var quit=new Forms.MenuItem("退出（同时关闭里面的应用）",delegate{Quit();});
+            var quit=new Forms.MenuItem(QuitLabel(),delegate{Quit();});
             trayMenu=new Forms.ContextMenu(new[]{open,new Forms.MenuItem("-"),quit});
+            trayMenu.Popup+=delegate{quit.Text=QuitLabel();};
             tray=new Forms.NotifyIcon();
             tray.Icon=icon;tray.Text="AI中控台";tray.ContextMenu=trayMenu;
             tray.MouseClick+=delegate(object sender,Forms.MouseEventArgs e){if(e.Button==Forms.MouseButtons.Left)Bring();};
@@ -81,7 +82,8 @@ internal sealed partial class Rail {
         Quit();
     }
     int[] AttachedFeeds(){
-        return layout.Managed.Select(t=>t.Platform).Where(id=>id>=0&&id<feeds.Length).Distinct().ToArray();
+        int code=EditorId();
+        return layout.Managed.Select(t=>t.Platform).Where(id=>id>=0&&!StaysOpen(id)).Select(id=>id==code?Claude:id).Where(id=>id<feeds.Length).Distinct().ToArray();
     }
     static int[] BusyApps(Feed.QuitCheck check,int[] attached){
         if(attached.Length==0)return new int[0];
@@ -92,13 +94,14 @@ internal sealed partial class Rail {
         if(closing||asking||quitLater||WaitForLaunch())return;
         asking=true;
         try{
-            var status=await Working(AttachedFeeds());
+            int code=EditorId();
+            var status=await Working(AttachedFeeds(),code>=0&&!StaysOpen(code)&&layout.Managed.Any(t=>t.Platform==code));
             if(closing||WaitForLaunch())return;
             // The user may have attached or released an app during the scan.
             var busy=BusyApps(status,AttachedFeeds());
             if(busy==null||busy.Length>0){
                 Bring();
-                string text=busy==null?"无法确认任务状态。退出将关闭已接入的应用，可能中断任务。确定退出吗？":string.Join("、",busy.Select(id=>names[id]))+" 可能还有任务在运行，退出会把任务停掉。\n\n确定退出吗？";
+                string text=busy==null?"无法确认任务状态。退出将关闭已接入的应用，可能中断任务。确定退出吗？":string.Join("、",busy.Select(id=>id==Claude?feeds[id]:names[id]))+" 可能还有任务在运行，退出会把任务停掉。\n\n确定退出吗？";
                 if(MessageBox.Show(this,text,"退出 AI中控台",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes||closing)return;
             }
             if(!WaitForLaunch())End();
@@ -109,12 +112,12 @@ internal sealed partial class Rail {
         quitLater=false;quitting=true;Close();
     }
     // A failed or timed-out scan cannot establish that all apps are idle.
-    static async Task<Feed.QuitCheck> Working(int[] apps){
+    static async Task<Feed.QuitCheck> Working(int[] apps,bool editor){
         if(apps.Length==0)return null;
         var scan=Task.Run(()=>{
             try{
-                var status=new Feed.QuitCheck(apps);
-                status.Busy=Feed.Working(new Feed().Scan(check:status));
+                var status=new Feed.QuitCheck(apps){Editor=editor};
+                status.Busy=Feed.Working(new Feed().Scan(check:status),editor);
                 return status;
             }catch(Exception){return null;}
         });

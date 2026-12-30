@@ -14,7 +14,7 @@ internal sealed partial class Rail {
     // Only this list controls the order of the launchers.
     static readonly int[] initialOrder={0,1,2,4,3,5};
     readonly StackPanel marks=Row();
-    readonly int[] order;
+    int[] order;
     static string OrderFile {
         get {
 #if TEST
@@ -25,21 +25,23 @@ internal sealed partial class Rail {
         }
     }
     internal static int[] DecodeOrder(string[] entries) {
-        var ids=entries.Select(name=>Array.FindIndex(names,n=>string.Equals(n,name.Trim(),StringComparison.OrdinalIgnoreCase)))
-                       .Where(i=>i>=0).Concat(initialOrder).Distinct().ToArray();
-        return ids;
+        // A leading dash marks a built-in app that the user removed.
+        var gone=initialOrder.Where(i=>entries.Any(name=>string.Equals("-"+names[i],name.Trim(),StringComparison.OrdinalIgnoreCase))).ToArray();
+        return entries.Where(name=>name.Trim()!="").Select(name=>Array.FindIndex(names,n=>string.Equals(n,name.Trim(),StringComparison.OrdinalIgnoreCase)))
+                       .Where(i=>i>=0).Concat(initialOrder).Concat(AppBook.Ids()).Distinct().Except(gone).ToArray();
     }
     static int[] LoadOrder(bool testing) {
         try{
             if(!testing&&File.Exists(OrderFile)&&new FileInfo(OrderFile).Length<=4096)
                 return DecodeOrder(File.ReadAllLines(OrderFile,Encoding.UTF8));
         }catch(IOException){}catch(UnauthorizedAccessException){}
-        return (int[])initialOrder.Clone();
+        // A new user starts with the apps that are really there.
+        return testing?(int[])initialOrder.Clone():initialOrder.Where(InstalledApp).Concat(AppBook.Ids()).ToArray();
     }
     internal static void WriteOrder(string path,int[] ids){
         string tmp=path+".tmp";
-        File.WriteAllLines(tmp,ids.Select(id=>names[id]),new UTF8Encoding(false));
-        if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
+        File.WriteAllLines(tmp,ids.Select(id=>names[id]).Concat(initialOrder.Except(ids).Select(id=>"-"+names[id])),new UTF8Encoding(false));
+        Disk.Swap(tmp,path);
     }
     internal static void MoveApp(int[] ids,int from,int to){
         int app=ids[from];

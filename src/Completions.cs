@@ -26,7 +26,7 @@ internal sealed partial class Feed {
             var calls=Val(e,"tool_calls") as System.Collections.ICollection;
             return type=="PLANNER_RESPONSE"&&Str(e,"status")=="DONE"&&(calls==null||calls.Count==0)&&!string.IsNullOrWhiteSpace(Str(e,"content"));
         }
-        if(app==2)return type=="assistant"&&!Flag(e,"isMeta")&&!Flag(e,"isSidechain")&&Str(Obj(e,"message"),"stop_reason")=="end_turn";
+        if(app==2)return type=="assistant"&&(Str(e,"entrypoint")==""||Str(e,"entrypoint")==Editor)&&!Flag(e,"isMeta")&&!Flag(e,"isSidechain")&&Str(Obj(e,"message"),"stop_reason")=="end_turn";
         if(app==4){
             if(type!="message"||Str(e,"role")!="assistant"||Str(e,"status")!="completed")return false;
             var content=Val(e,"content") as System.Collections.IEnumerable;
@@ -127,12 +127,12 @@ internal sealed partial class Feed {
             foreach(var f in folder.EnumerateFiles("*.result.json"))yield return f;
         }
     }
-    internal DateTime[] Poll(){
+    internal DateTime[] Poll(bool editor=false){
         var changes=new DateTime[5];
         for(int app=0;app<5;app++){
-            // These records come from Claude Code in VS Code, not from the
-            // desktop app behind the icon.
-            if(app==2)continue;
+            // These records come from Claude Code in VS Code, which the user
+            // may not have in the rail.
+            if(app==2&&!editor)continue;
             try{
                 foreach(var f in (app==3?Results():Files(app))){
                     try{

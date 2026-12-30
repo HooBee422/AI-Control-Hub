@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace AIRail {
@@ -43,9 +44,9 @@ internal static partial class Native {
             if(DwmUpdateThumbnailProperties(thumb,ref prop)!=0)Drop(ref thumb);
         }
         void Backdrop(){
-            if(!Active||hidden||cornerOnly||!Live||!IsWindowVisible(Target.H)||last.H<=cutHeight)return;
+            if(!Active||hidden||!Live||!IsWindowVisible(Target.H)||last.H<=cutHeight)return;
             // Never repeat the application's own window controls.
-            Mirror(ref underHeader,new Box(0,Target.Platform==3?1:0,last.W-cutWidth,cutHeight));
+            Mirror(ref underHeader,new Box(0,TopLine,last.W-cutWidth,cutHeight));
             Mirror(ref underBody,new Box(0,cutHeight,last.W,last.H));
         }
         // Reconstruct only the rounded padding under the cut-out. Drawing
@@ -121,10 +122,33 @@ internal static partial class Native {
         int hidePosted;
         // Let the posted hide drain before considering a visible HWND a new
         // activation. Otherwise every fast switch queues one more hide.
-        bool HidePending {get{return hideLater&&unchecked((uint)(Environment.TickCount-hidePosted))<450;}}
-        void Conceal(){
+        bool HidePending {get{return Hiding||hideLater&&unchecked((uint)(Environment.TickCount-hidePosted))<450;}}
+        // Another process hides its own window, and this waits until it has.
+        // The next page already covers it, so let another thread do that.
+        System.Threading.Tasks.Task hiding;
+        bool Hiding {get{return hiding!=null&&!hiding.IsCompleted;}}
+        // The same for showing it early, on press.
+        System.Threading.Tasks.Task staging;
+        bool Staging {get{return staging!=null&&!staging.IsCompleted;}}
+        internal bool Moving {get{return Hiding||Staging;}}
+        internal System.Threading.Tasks.Task Moved(){
+            return System.Threading.Tasks.Task.WhenAll(new[]{hiding,staging}.Where(t=>t!=null));
+        }
+        Func<int[]> parting;
+        void Remember(){parting=Camera();}
+        void Conceal(bool aside=false){
+            var look=parting;parting=null;
             var h=Target.H;
-            if(!IsWindowVisible(h))return;
+            if(!IsWindowVisible(h)||Hiding||Staging)return;
+            if(aside&&Target.Pid!=me){
+                hidePosted=Environment.TickCount;hideLater=true;
+                hiding=System.Threading.Tasks.Task.Run(delegate{
+                    // How full it looks, to know when it is painted next time.
+                    if(look!=null){var px=look();if(px!=null)fullness=Fullness(px);}
+                    SetWindowPos(h,IntPtr.Zero,0,0,0,0,HideOnly);
+                });
+                return;
+            }
             if(Stuck(h,SwitchProbeMs)){
                 hidePosted=Environment.TickCount;
                 hideLater=SetWindowPos(h,IntPtr.Zero,0,0,0,0,HideOnly|Posted);
@@ -182,7 +206,7 @@ internal static partial class Native {
         internal bool Late {get;private set;}
         internal bool Live {get{return Target!=null&&Target.Alive;}}
         internal bool Reappeared {
-            get{return !Active&&!primed&&!working&&!HidePending&&Live&&IsWindowVisible(Target.H)&&
+            get{return !Active&&!primed&&!working&&!Staging&&!HidePending&&Live&&IsWindowVisible(Target.H)&&
                 !IsIconic(Target.H)&&IsWindowEnabled(Target.H);}
         }
         Placement original;
@@ -224,6 +248,38 @@ internal static partial class Native {
             try{return GetWindowRgn(h,r)==0;}finally{DeleteObject(r);}
         }
         static int Pad(int v){return v>=0&&v<=64?v:0;}
+        // Programs drop the shape of their window for a moment while they are
+        // being resized, each in its own way, and their buttons flash up. Hold
+        // a small plate in the colour of the header in front until it is over.
+        internal Func<System.Windows.Media.Brush> Filler;
+        System.Windows.Interop.HwndSource plate;
+        int plateTicket;
+        bool plateUp;
+        internal void Shield(){
+            if(!Active||hidden||!Live||!masked||cutWidth<=0||cutHeight<=0||Filler==null||IsIconic(host)||!IsWindowVisible(host))return;
+            var fg=GetForegroundWindow();if(fg!=host&&fg!=Target.H)return;
+            var c=Client(host);int w=Layout.BodyWidth(c.W,left,rightInset);
+            if(w<300||c.H<200)return;
+            if(plate==null||plate.IsDisposed){
+                plate=new System.Windows.Interop.HwndSource(new System.Windows.Interop.HwndSourceParameters("",cutWidth,cutHeight){
+                    WindowStyle=unchecked((int)0x80000000),ExtendedWindowStyle=0x08000080,ParentWindow=host});
+                plate.RootVisual=new System.Windows.Controls.Border();
+            }
+            var fill=(System.Windows.Controls.Border)plate.RootVisual;fill.Background=Filler();
+            int right=c.L+left+w;
+            SetWindowPos(plate.Handle,IntPtr.Zero,right-cutWidth,c.T,cutWidth,cutHeight,0x250); // show at the top, no activation
+            plateUp=true;Unshield(++plateTicket);
+        }
+        async void Unshield(int ticket){
+            await System.Threading.Tasks.Task.Delay(330);
+            if(ticket!=plateTicket)return;
+            KeepClip();HidePlate();
+        }
+        void HidePlate(){
+            if(!plateUp)return;
+            plateUp=false;plateTicket++;
+            if(plate!=null&&!plate.IsDisposed)SetWindowPos(plate.Handle,IntPtr.Zero,0,0,0,0,HideOnly);
+        }
         void Measure(){
             var h=Target.H;Box frame;
             if(!GetWindowRect(h,out frame))throw new InvalidOperationException("窗口不可用");
@@ -238,11 +294,100 @@ internal static partial class Native {
                 double scale=GetDpiForWindow(h)/96.0;
                 cutWidth=(int)Math.Ceiling((Target.Platform==3?139:Layout.Buttons(Target.Platform))*scale);
                 cutHeight=(int)Math.Ceiling((Target.Platform==3?32:Layout.ButtonHeight(Target.Platform))*scale);
+                if(Target.Platform>=AppBook.First){
+                    own=Covers.Of(Target.App);
+                    cutWidth=own==null?0:(int)Math.Ceiling(own.Width*scale);cutHeight=own==null?0:(int)Math.Ceiling(own.Height*scale);
+                }
             }
         }
+        // The buttons of an added program as cut out now, see Covers.
+        Caption.Found own;
+        IntPtr verified;
+        int captionEpoch;
+        internal Action<int,int> HeaderColor;
+        // An added program whose own buttons were not recognized.
+        internal Action<int> Unknown;
+        async void FindButtons(){
+            int epoch=++captionEpoch;
+            if(Target.Platform>=AppBook.First)FollowColor(epoch);
+            // Looking takes the program's time as well. Once per window.
+            if(Target.Platform<AppBook.First||verified==Target.H)return;
+            foreach(int ms in new[]{120,500,1200,2500,5000,10000}){
+                await System.Threading.Tasks.Task.Delay(ms);
+                if(epoch!=captionEpoch||!Active||!Live)return;
+                if(hidden||working||!IsWindowVisible(Target.H))continue;
+                try{if(await LookForButtons(()=>epoch==captionEpoch&&Active&&!hidden&&!working&&Live)){verified=Target==null?IntPtr.Zero:Target.H;return;}}
+                catch(InvalidOperationException){maskDpi=0;}
+            }
+            // Nothing found although it has no ordinary title bar. Say what can
+            // be done, instead of leaving the user with doubled buttons.
+            if(epoch==captionEpoch&&Active&&!hidden&&Live&&trimTop<16&&Covers.Unseen(Target.App)&&Unknown!=null)Unknown(Target.Platform);
+        }
+        // The header does not keep its colour: a start screen is often dark and
+        // the page after it light, and themes change. Keep reading the few
+        // pixels beside the gap, as the screen shows them, while in front.
+        async void FollowColor(int epoch){
+            int before=-1;bool changing=false;long since=Environment.TickCount;
+            while(true){
+                await System.Threading.Tasks.Task.Delay(changing?80:unchecked(Environment.TickCount-since)<8000?250:500);
+                if(epoch!=captionEpoch||!Active||!Live)return;
+                changing=false;
+                if(hidden||working||!masked||cutWidth<=0||cutHeight<=TopLine+4||IsIconic(host)||!IsWindowVisible(host)){before=-1;continue;}
+                int w=Math.Max(8,(int)(14*maskDpi/96.0)),h=cutHeight-TopLine-1,x=last.R-cutWidth-w-1,y=last.T+TopLine+1;
+                if(x<=last.L)continue;
+                var guest=Target.H;string app=Target.App;int color=-1;
+                try{
+                    color=await System.Threading.Tasks.Task.Run(delegate{
+                        // Not when a menu or another program is in front.
+                        foreach(var p in new[]{new XY{X=x,Y=y},new XY{X=x+w-1,Y=y+h-1},new XY{X=x+w/2,Y=y+h/2}})
+                            if(GetAncestor(WindowFromPoint(p),2)!=guest)return -1;
+                        var px=new int[w*h];
+                        return ReadScreen(x,y,w,h,px)?Caption.Single(px):-1;
+                    });
+                }catch(Exception){}
+                if(epoch!=captionEpoch||!Active||!Live)return;
+                if(color<0||last.R-cutWidth-w-1!=x||last.T+TopLine+1!=y){before=-1;continue;}
+                // Twice the same, so that a fade is not followed step by step.
+                if(color!=before){before=color;changing=true;continue;}
+                Covers.Learn(app,null,color);
+                if(HeaderColor!=null)HeaderColor(Target.Platform,color);
+            }
+        }
+        async System.Threading.Tasks.Task<bool> LookForButtons(Func<bool> current){
+            var h=Target.H;string app=Target.App;double scale=GetDpiForWindow(h)/96.0;
+            int right=trimRight,top=trimTop,w=(int)(230*scale),rows=(int)(56*scale),color=-1;
+            Caption.Found seen=null;
+            await System.Threading.Tasks.Task.Run(delegate{
+                if(Stuck(h))return;
+                seen=Caption.Ask(h,scale);
+                var px=Caption.Read(h,right,top,w,rows);if(px==null)return;
+                // Buttons that are cut out already may be missing in the picture.
+                if(seen==null)seen=Covers.Known(app)?Covers.Of(app):Caption.Detect(px,w,rows,scale);
+                if(seen!=null)color=Caption.Beside(px,w,scale,seen);
+            });
+            if(seen==null||!current()||Target.H!=h)return false;
+            Covers.Learn(app,seen,color);
+            if(!Recut())return false;
+            if(color>=0&&HeaderColor!=null)HeaderColor(Target.Platform,color);
+            return color>=0;
+        }
+        // A window without a title bar of its own still gets the 1 px border of
+        // Windows, inside its client area at the top. Added programs can be of
+        // any kind, so never show their first row. The header colour is behind.
+        int TopLine {get{return Target.Platform==3||Target.Platform>=AppBook.First?1:0;}}
+        // Follow what is known about the buttons now.
+        internal bool Recut(){
+            if(!Active||hidden||working||!Live||last.W<=0||Target.Platform<AppBook.First)return false;
+            var next=Covers.Of(Target.App);
+            if(next==null?own==null:next.Near(own))return true;
+            if(Stuck(Target.H,SwitchProbeMs))return false;
+            working=true;
+            try{Measure();Mask(last.W+trimLeft+trimRight,last.H+trimTop+trimBottom);}finally{working=false;}
+            Backdrop();return true;
+        }
+        internal void LookAgain(){verified=IntPtr.Zero;if(Active&&Live){Recut();FindButtons();}}
         void Mask(int w,int h,int tipStart=0,int tipEnd=0,int padding=0){
-            // WinUI paints a 1 px dark rule inside its client area at the top.
-            int firstRow=trimTop+(Target.Platform==3?1:0);
+            int firstRow=trimTop+TopLine;
             var body=CreateRectRgn(trimLeft,firstRow,w-trimRight,h-trimBottom);
             var buttons=CreateRectRgn(w-trimRight-cutWidth,0,w,trimTop+cutHeight);
             IntPtr tip=IntPtr.Zero;
@@ -260,7 +405,7 @@ internal static partial class Native {
                 if(SetWindowRgn(Target.H,body,true)==0){DeleteObject(copy);throw new InvalidOperationException("无法对齐窗口按钮");}
                 ForgetClip();clip=copy;
                 visibleStart=tipStart;visibleEnd=tipEnd;
-                body=IntPtr.Zero;cornerOnly=false;masked=true;maskDpi=GetDpiForWindow(Target.H);
+                body=IntPtr.Zero;masked=true;maskDpi=GetDpiForWindow(Target.H);
             }finally{
                 if(tip!=IntPtr.Zero)DeleteObject(tip);
                 if(buttons!=IntPtr.Zero)DeleteObject(buttons);
@@ -283,7 +428,7 @@ internal static partial class Native {
             try{return GetWindowRgn(Target.H,now)!=0&&EqualRgn(now,clip);}finally{DeleteObject(now);}
         }
         void KeepClip(){
-            if(working||!Active||hidden||primed||cornerOnly||!masked||!Live||last.W<=0||reclips>=MaxReclips||
+            if(working||!Active||hidden||primed||!masked||!Live||last.W<=0||reclips>=MaxReclips||
                 ClipIntact()||Stuck(Target.H,SwitchProbeMs))return;
             reclips++;working=true;
             try{Mask(last.W+trimLeft+trimRight,last.H+trimTop+trimBottom);}
@@ -301,34 +446,22 @@ internal static partial class Native {
         }
         // A parked native window can lose its swap chain. Let it start
         // presenting behind the opaque host before it becomes interactive.
-        bool cornerOnly;
         bool primed;
-        // A fully occluded Chromium window can postpone the first paint.
-        // Show only a 2 px corner of its masked client while the page warms.
-        // Mask restores the normal cut-out on commit or cancellation.
-        bool StageCorner(IntPtr h){
-            if(!masked||last.W<=0||last.H<=0)return false;
-            var edge=CreateRectRgn(trimLeft,trimTop,trimLeft+2,trimTop+2);
-            if(edge==IntPtr.Zero)return false;
-            if(SetWindowRgn(h,edge,true)==0){DeleteObject(edge);return false;}
-            cornerOnly=true;
-            return true;
-        }
-        [DllImport("user32.dll")]static extern IntPtr GetDC(IntPtr hwnd);
-        [DllImport("user32.dll")]static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
+        [DllImport("user32.dll")]internal static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")]internal static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
         [DllImport("gdi32.dll")]static extern uint GetPixel(IntPtr dc,int x,int y);
         [DllImport("user32.dll")]static extern bool GetCursorPos(out XY point);
-        [DllImport("gdi32.dll")]static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")]internal static extern IntPtr CreateCompatibleDC(IntPtr dc);
         [StructLayout(LayoutKind.Sequential)]
-        struct BitmapInfo {
+        internal struct BitmapInfo {
             public int size,width,height;
             public ushort planes,bits;
             public int compression,imageBytes,xPixels,yPixels,used,important;
         }
-        [DllImport("gdi32.dll")]static extern IntPtr CreateDIBSection(IntPtr dc,ref BitmapInfo info,uint usage,out IntPtr pixels,IntPtr section,uint offset);
-        [DllImport("gdi32.dll")]static extern bool GdiFlush();
-        [DllImport("gdi32.dll")]static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
-        [DllImport("gdi32.dll")]static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")]internal static extern IntPtr CreateDIBSection(IntPtr dc,ref BitmapInfo info,uint usage,out IntPtr pixels,IntPtr section,uint offset);
+        [DllImport("gdi32.dll")]internal static extern bool GdiFlush();
+        [DllImport("gdi32.dll")]internal static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+        [DllImport("gdi32.dll")]internal static extern bool DeleteDC(IntPtr dc);
         [DllImport("gdi32.dll")]static extern bool BitBlt(IntPtr dst,int x,int y,int w,int h,IntPtr src,int sx,int sy,uint op);
         int visibleStart,visibleEnd;
         System.Windows.Threading.DispatcherTimer hover;
@@ -347,24 +480,28 @@ internal static partial class Native {
         // the pointer is the lower edge of the tooltip, in either theme.
         // The DC and its one-line bitmap never outlive this call.
         static bool ToolbarLine(int x,int y,int[] light,uint[] colors){
+            if(!ReadScreen(x,y,light.Length,1,light))return false;
+            for(int i=0;i<light.Length;i++){
+                int c=light[i],r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+                colors[i]=(uint)(r|(g<<8)|(b<<16));
+                light[i]=(r*3+g*6+b)/10;
+            }
+            return true;
+        }
+        static bool ReadScreen(int x,int y,int w,int h,int[] into){
             var screen=GetDC(IntPtr.Zero);
             if(screen==IntPtr.Zero)return false;
             IntPtr dc=IntPtr.Zero,row=IntPtr.Zero,prev=IntPtr.Zero;
             try{
                 dc=CreateCompatibleDC(screen);
-                var info=new BitmapInfo{size=Marshal.SizeOf(typeof(BitmapInfo)),width=light.Length,height=-1,planes=1,bits=32};
+                var info=new BitmapInfo{size=Marshal.SizeOf(typeof(BitmapInfo)),width=w,height=-h,planes=1,bits=32};
                 IntPtr pixels;row=CreateDIBSection(screen,ref info,0,out pixels,IntPtr.Zero,0);
                 if(dc==IntPtr.Zero||row==IntPtr.Zero||pixels==IntPtr.Zero)return false;
                 prev=SelectObject(dc,row);
-                if(prev==IntPtr.Zero||!BitBlt(dc,0,0,light.Length,1,screen,x,y,0xCC0020))return false;
+                if(prev==IntPtr.Zero||!BitBlt(dc,0,0,w,h,screen,x,y,0xCC0020))return false;
                 // One contiguous copy, rather than hundreds of GetPixel
                 // calls per frame. DIB pixels are BGRX, not COLORREF.
-                GdiFlush();Marshal.Copy(pixels,light,0,light.Length);
-                for(int i=0;i<light.Length;i++){
-                    int c=light[i],r=(c>>16)&255,g=(c>>8)&255,b=c&255;
-                    colors[i]=(uint)(r|(g<<8)|(b<<16));
-                    light[i]=(r*3+g*6+b)/10;
-                }
+                GdiFlush();Marshal.Copy(pixels,into,0,w*h);
                 return true;
             }finally{
                 if(prev!=IntPtr.Zero)SelectObject(dc,prev);
@@ -408,16 +545,54 @@ internal static partial class Native {
                 if(IsWindowVisible(h))return false;
                 // The previous posted hide has already been delivered.
                 dock.hideLater=true;dock.hidePosted=Environment.TickCount;
-                if(!dock.Prime(parent,guest,96)||dock.cornerOnly!=guest.NativeEditor)return false;
+                if(!dock.Prime(parent,guest,96)||!dock.ClipIntact())return false;
                 dock.CancelPrime();
-                if(IsWindowVisible(h)||dock.cornerOnly||!dock.ClipIntact())return false;
+                if(IsWindowVisible(h)||!dock.ClipIntact())return false;
                 if(!dock.Prime(parent,guest,96)||!dock.TryJoin(parent,guest,96,false))return false;
                 var area=Client(parent);var body=Client(h);
-                return dock.Active&&IsWindowVisible(h)&&!dock.primed&&!dock.cornerOnly&&dock.ClipIntact()&&
+                return dock.Active&&IsWindowVisible(h)&&!dock.primed&&dock.ClipIntact()&&
                     body.L==area.L+96&&body.R==area.R-154&&body.T==area.T&&body.B==area.B;
             }finally{
                 dock.clipEpoch++;dock.WatchGuest(false);dock.WatchToolbar(false);
                 dock.Active=false;dock.RemoveBackdrop();dock.ForgetClip();
+            }
+        }
+        // A real window of its own, off screen, with drawn buttons.
+        internal static bool CheckOwnButtons(IntPtr parent){
+            // Creating a form replaces where this thread's awaits continue.
+            var context=System.Threading.SynchronizationContext.Current;
+            int id=AppBook.Add(new Extra{Name="Painted",Exe="PaintedTest",Launch="x"},new string[0]);
+            var form=new System.Windows.Forms.Form{FormBorderStyle=System.Windows.Forms.FormBorderStyle.None,ShowInTaskbar=false,
+                StartPosition=System.Windows.Forms.FormStartPosition.Manual,Left=-20000,Top=-20000,Width=900,Height=600};
+            form.Paint+=delegate(object sender,System.Windows.Forms.PaintEventArgs e){
+                double s=GetDpiForWindow(form.Handle)/96.0;int w=(int)(230*s),h=(int)(56*s);
+                var px=Caption.Sample(w,h,s,34,18,0xE6EBFB,0x303030);
+                using(var bmp=new System.Drawing.Bitmap(w,h)){
+                    for(int i=0;i<px.Length;i++)bmp.SetPixel(i%w,i/w,System.Drawing.Color.FromArgb(px[i]|unchecked((int)0xFF000000)));
+                    e.Graphics.Clear(System.Drawing.Color.White);e.Graphics.DrawImage(bmp,form.ClientSize.Width-w,0,w,h);
+                }
+            };
+            var dock=new Dock(null){host=parent,Target=new Target{App="PaintedTest",H=form.Handle,Pid=me}};
+            int color=-1;dock.HeaderColor=(p,c)=>{if(p==id)color=c;};
+            var region=CreateRectRgn(0,0,1,1);
+            try{
+                if(!dock.TryJoin(parent,dock.Target,96,false))return false;
+                dock.captionEpoch++; // run the look below by hand
+                form.Refresh();
+                var frame=new System.Windows.Threading.DispatcherFrame();
+                var look=dock.LookForButtons(()=>true);
+                look.ContinueWith(delegate{frame.Continue=false;});
+                System.Windows.Threading.Dispatcher.PushFrame(frame);
+                if(!look.Result||color!=0xE6EBFB||GetWindowRgn(form.Handle,region)==0)return false;
+                double z=GetDpiForWindow(form.Handle)/96.0;int right=dock.last.W;
+                Func<double,double,bool> shown=(x,y)=>PtInRegion(region,right-(int)(x*z),(int)(y*z));
+                // Minimize, maximize and close are gone, the icon beside them stays.
+                return !PtInRegion(region,200,0)&&PtInRegion(region,200,1)&&!shown(18,16)&&!shown(52,16)&&!shown(86,16)&&shown(132,16)&&shown(18,45)&&dock.ClipIntact();
+            }finally{
+                dock.clipEpoch++;dock.captionEpoch++;dock.WatchGuest(false);dock.WatchToolbar(false);
+                dock.Active=false;dock.RemoveBackdrop();dock.ForgetClip();DeleteObject(region);form.Dispose();
+                System.Threading.SynchronizationContext.SetSynchronizationContext(context);
+                System.IO.File.Delete(AppBook.FilePath);AppBook.Load();
             }
         }
         internal static bool CheckAway(IntPtr parent,IntPtr h){
@@ -481,7 +656,7 @@ internal static partial class Native {
                 GetAncestor(WindowFromPoint(p),2)==Target.H;
         }
         async void CheckToolbar(object sender,EventArgs e){
-            if(working||!Active||hidden||cornerOnly||!masked||readingTip||!Live||IsIconic(host))return;
+            if(working||!Active||hidden||!masked||readingTip||!Live||IsIconic(host))return;
             int unit=Math.Max(1,(int)Math.Round(maskDpi/12.0));
             int width=Math.Min(last.W,cutWidth+unit*14);
             XY p=new XY();
@@ -500,7 +675,7 @@ internal static partial class Native {
                     });
                 }catch(Exception){return;}
                 finally{readingTip=false;}
-                if(epoch!=sampleEpoch||working||!Active||hidden||cornerOnly||!Live||IsIconic(host)||last.R-width!=x||last.T+cutHeight+1!=y)return;
+                if(epoch!=sampleEpoch||working||!Active||hidden||!Live||IsIconic(host)||last.R-width!=x||last.T+cutHeight+1!=y)return;
                 XY now;
                 if(!GetCursorPos(out now)||!OnToolbar(now,unit)||Math.Abs(now.X-p.X)>unit||Math.Abs(now.Y-p.Y)>unit)
                     tip=null;
@@ -522,35 +697,85 @@ internal static partial class Native {
             }catch(InvalidOperationException){maskDpi=0;}
             finally{working=false;}
         }
-        // A Chromium window can be visible before its first GPU present.
-        // Only test the one exposed corner of the staged editor window. Its
-        // own DC always reports white, so check the composited pixel. Never
-        // store pixels or wait for a particular application theme.
-        internal System.Threading.Tasks.Task<bool> CheckFirstPaint(){
-            if(!primed||!cornerOnly||!Live)return System.Threading.Tasks.Task.FromResult(false);
-            var h=Target.H;var p=new XY{X=last.L+1,Y=last.T+1};
-            return System.Threading.Tasks.Task.Run(delegate{
-                if(GetAncestor(WindowFromPoint(p),2)!=h)return false;
-                var dc=GetDC(IntPtr.Zero);if(dc==IntPtr.Zero)return false;
-                try{return GetPixel(dc,p.X,p.Y)==0xFFFFFF;}
-                finally{ReleaseDC(IntPtr.Zero,dc);}
-            });
+        // A window is visible well before its page is painted, and after a new
+        // size it is laid out again. It is shown right behind the page in view
+        // meanwhile, so look at its own picture until there is something in it
+        // that no longer changes. Only a few pixels are compared, none kept.
+        [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+        int[] picture;
+        // The share of its most common colour when it was last in view.
+        volatile int fullness=-1;
+        static int[] Picture(IntPtr h,int l,int t,int w,int rows){
+            Box r;const int Step=12;
+            if(w<Step*4||rows<Step*4||!GetWindowRect(h,out r)||r.W<l+w||r.H<t+rows||r.W>8000||r.H>8000)return null;
+            IntPtr screen=GetDC(IntPtr.Zero),dc=IntPtr.Zero,map=IntPtr.Zero,prev=IntPtr.Zero,bits;
+            if(screen==IntPtr.Zero)return null;
+            try{
+                dc=CreateCompatibleDC(screen);
+                var info=new BitmapInfo{size=Marshal.SizeOf(typeof(BitmapInfo)),width=r.W,height=-r.H,planes=1,bits=32};
+                map=CreateDIBSection(screen,ref info,0,out bits,IntPtr.Zero,0);
+                if(dc==IntPtr.Zero||map==IntPtr.Zero)return null;
+                prev=SelectObject(dc,map);
+                if(!PrintWindow(h,dc,2))return null;
+                GdiFlush();
+                int nx=w/Step,ny=rows/Step;var px=new int[nx*ny];var line=new int[w];
+                for(int y=0;y<ny;y++){
+                    // Shifted from row to row, so that thin lines are met too.
+                    Marshal.Copy(bits+((t+y*Step+y%5)*r.W+l)*4,line,0,w);
+                    for(int x=0;x<nx;x++)px[y*nx+x]=line[x*Step+y*5%Step]&0xFFFFFF;
+                }
+                return px;
+            }finally{
+                if(prev!=IntPtr.Zero)SelectObject(dc,prev);
+                if(map!=IntPtr.Zero)DeleteObject(map);
+                if(dc!=IntPtr.Zero)DeleteDC(dc);
+                ReleaseDC(IntPtr.Zero,screen);
+            }
         }
-        void RestoreClip(){
-            if(cornerOnly&&Live)Mask(last.W+trimLeft+trimRight,last.H+trimTop+trimBottom);
+        // In tenths of a percent.
+        internal static int Fullness(int[] px){return px.GroupBy(c=>c).Max(g=>g.Count())*1000/px.Length;}
+        internal static bool Painted(int[] before,int[] now,int usual){
+            if(before==null||before.Length!=now.Length)return false;
+            int one=Fullness(now),moved=0;
+            // Nearly one colour is an empty page, unless it looked so before.
+            if(usual<940&&one>=(usual<0?970:Math.Max(700,usual+60)))return false;
+            for(int i=0;i<now.Length;i++)if(before[i]!=now[i])moved++;
+            return moved*100<=now.Length*2;
         }
-        internal bool Prime(IntPtr parent,Target t,int x){
-            if(Active||!Live||working||Target.H!=t.H||host!=parent||IsWindowVisible(t.H)||
+        Func<int[]> Camera(){
+            var h=Target.H;int l=trimLeft,t=trimTop+cutHeight+TopLine,w=last.W,rows=last.H-cutHeight-TopLine;
+            return ()=>Picture(h,l,t,w,rows);
+        }
+        // True as long as it is worth waiting.
+        internal async System.Threading.Tasks.Task<bool> CheckFirstPaint(){
+            if(!primed||!Live||last.W<=0)return false;
+            var h=Target.H;var before=picture;
+            var now=await System.Threading.Tasks.Task.Run(Camera());
+            if(!primed||!Live||Target.H!=h||now==null)return false;
+            picture=now;
+            return !Painted(before,now,fullness);
+        }
+        internal bool Prime(IntPtr parent,Target t,int x,IntPtr front=default(IntPtr)){
+            if(Active||!Live||working||Hiding||Target.H!=t.H||host!=parent||IsWindowVisible(t.H)||
                IsIconic(t.H)||IsZoomed(t.H)||Stuck(t.H,SwitchProbeMs)||!IsWindowEnabled(t.H))return false;
             // A hidden HWND has already consumed any previous posted hide.
-            hideLater=false;primed=true;
+            hideLater=false;primed=true;picture=null;
             try {
                 hidden=false;
                 if(!Align(x,!masked||maskDpi!=GetDpiForWindow(t.H)||!last.Equals(Client(t.H)))){
                     CancelPrime();return false;
                 }
-                bool atFront=t.NativeEditor&&StageCorner(t.H);
-                if(!SetWindowPos(t.H,atFront?IntPtr.Zero:parent,0,0,0,0,0x253)){CancelPrime();return false;}
+                // Between the page in view and the frame. Chromium stops painting
+                // behind the opaque frame, but not behind a window with a shape,
+                // which the page in view always has.
+                var above=front!=IntPtr.Zero&&IsWindowVisible(front)&&!IsIconic(front)?front:parent;
+                if(t.Pid!=me){
+                    var h=t.H;
+                    staging=System.Threading.Tasks.Task.Run(delegate{SetWindowPos(h,above,0,0,0,0,0x253);});
+                    TaskButton(true);
+                    return true;
+                }
+                if(!SetWindowPos(t.H,above,0,0,0,0,0x253)){CancelPrime();return false;}
                 TaskButton(true);
                 return true;
             }catch{CancelPrime();return false;}
@@ -558,16 +783,25 @@ internal static partial class Native {
         internal void CancelPrime(){
             if(!primed)return;
             primed=false;
+            if(Staging){Unstage(Target.H);return;}
+            Unprime();
+        }
+        // Given up while the program was still showing it.
+        async void Unstage(IntPtr h){
+            try{await staging;}catch(Exception){}
+            if(!primed&&!Active&&!Staging&&Live&&Target.H==h)Unprime();
+        }
+        void Unprime(){
             if(!Active&&Live&&IsWindowVisible(Target.H))
                 Conceal();
-            // Join restores the clip of a guest that is busy now.
-            try{if(!cornerOnly||!Live||!Stuck(Target.H,SwitchProbeMs))RestoreClip();}catch(InvalidOperationException){maskDpi=0;}
         }
         internal bool TryJoin(IntPtr parent,Target t,int x,bool focus){
             if(!t.Alive||!t.NativeWindow||GetParent(t.H)!=IntPtr.Zero||!IsWindowEnabled(t.H))
                 throw new InvalidOperationException("请先处理应用中的弹窗");
             if(Target!=null&&(!Live||Target.H!=t.H)&&!Restore())throw new InvalidOperationException("请先还原原窗口");
             if(!Live)Capture(parent,t);
+            // Its last hide has not finished. It would arrive after the show.
+            if(Hiding||Staging)return false;
             try{
                 absent=0;
                 if(IsIconic(t.H)||IsZoomed(t.H))ShowWindow(t.H,9);
@@ -579,7 +813,6 @@ internal static partial class Native {
                 // Leave the previous dock active until the new layout succeeds.
                 if(!Align(x,resized,joining:true))return false;
                 primed=false;Active=true;hidden=false;
-                RestoreClip();
                 if(!IsWindowVisible(t.H)){
                     hideLater=false;
                     if(!SetWindowPos(t.H,IntPtr.Zero,0,0,0,0,0x253))
@@ -591,7 +824,7 @@ internal static partial class Native {
                     if(GetForegroundWindow()==host)Uncover();else FollowGuest();
                 }
                 Backdrop();if(!prepared)TaskButton(true);
-                KeepClip();SettleClip();
+                KeepClip();SettleClip();FindButtons();
                 tries=1;
                 return true;
             }catch{Restore();throw;}
@@ -625,7 +858,7 @@ internal static partial class Native {
         // Join does that later, when the user opens the page.
         void Capture(IntPtr parent,Target t,bool quiet=false){
                 // Writing the same style back only checks our access to it.
-                if(SetBits(t.H,-16,Style(t.H))==0)throw new InvalidOperationException("权限不同，已切到独立窗口");
+                if(SetBits(t.H,-16,Style(t.H))==0)throw new InvalidOperationException("它以管理员身份运行，中控台接不进来。请退出它，再从中控台打开");
                 original=Read(t.H);
                 // Chromium clips a maximized window itself. Judge the region
                 // only after the window is back to its normal state.
@@ -719,7 +952,7 @@ internal static partial class Native {
                 left=x;
                 Late=false;
                 bool resize=force||last.W!=w||last.H!=h;
-                if(resize){sampleEpoch++;Measure();}
+                if(resize){sampleEpoch++;if(!joining&&last.W>0)Shield();Measure();}
                 if(!SetWindowPos(Target.H,IntPtr.Zero,l-trimLeft,top-trimTop,w+trimLeft+trimRight,h+trimTop+trimBottom,resize?0x214u:0x615u))
                     throw new InvalidOperationException("应用窗口暂时不能移动");
                 if(resize){
@@ -739,16 +972,17 @@ internal static partial class Native {
             // A notification or a project link can show the parked HWND again.
             // Keep the PID-scoped foreground event until we release the window.
             if(!Active&&!Reappeared)return;
-            WatchToolbar(false);RemoveBackdrop();Active=false;
+            WatchToolbar(false);RemoveBackdrop();HidePlate();Active=false;captionEpoch++;
             absent=0;
             if(!Live)return;
-            Conceal();
+            if(!IsIconic(host)&&masked&&last.W>0)Remember();
+            Conceal(true);
             if(popupsDown)popupsDown=!Popups(Target.H,true);
         }
         internal void HostState(){
             if(!Active||!Live||working)return;
             if(IsIconic(host)){
-                if(!hidden){RemoveBackdrop();hidden=true;Conceal();}
+                if(!hidden){RemoveBackdrop();HidePlate();hidden=true;Conceal();}
                 if(!popupsDown)popupsDown=Popups(Target.H,false);
             }else{
                 // Still busy: stay hidden, the next tick tries again.
@@ -784,24 +1018,26 @@ internal static partial class Native {
                     Align(left,true);
             }
         }
-        internal bool Restore(){
-            if(working)return false;
+        internal bool Restore(bool leaveHidden=false){
+            if(working||Live&&Moving)return false;
             if(Live){
                 if(Stuck(Target.H,700))return false;
                 var h=Target.H;
                 if(masked&&SetWindowRgn(h,IntPtr.Zero,true)==0)return false;
                 masked=false;
                 if(frameChanged){int normal=0;DwmSetWindowAttribute(h,2,ref normal,4);frameChanged=false;}
-                var p=original;
+                var p=original;if(leaveHidden)p.show=0;
                 if(!SetWindowPlacement(h,ref p))return false;
-                if(!IsWindowVisible(h))ShowWindow(h,8);
-                if(popupsDown)Popups(h,true);
-                TaskButton(false);
+                if(!leaveHidden){
+                    if(!IsWindowVisible(h))ShowWindow(h,8);
+                    if(popupsDown)Popups(h,true);
+                    TaskButton(false);
+                }
                 if(transitionsDisabled)SetInstant(h,false);
             }
             if(Target!=null)Guard.Drop(Target.H);
-            ForgetClip();clipEpoch++;reclips=0;Late=false;
-            WatchToolbar(false);WatchGuest(false);RemoveBackdrop();Target=null;cornerOnly=false;primed=false;transitionsDisabled=false;maskDpi=0;frameChanged=false;Active=false;taskHidden=false;masked=false;hidden=false;popupsDown=false;hideLater=false;absent=0;tries=0;last=new Box();
+            ForgetClip();clipEpoch++;captionEpoch++;reclips=0;Late=false;
+            WatchToolbar(false);WatchGuest(false);RemoveBackdrop();HidePlate();Target=null;fullness=-1;primed=false;transitionsDisabled=false;maskDpi=0;frameChanged=false;Active=false;taskHidden=false;masked=false;hidden=false;popupsDown=false;hideLater=false;absent=0;tries=0;last=new Box();
             return true;
         }
     }

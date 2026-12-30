@@ -56,7 +56,7 @@ internal static partial class Native {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file)));
                 string tmp=file+".tmp";
                 File.WriteAllLines(tmp,new[]{(quit?"quit ":"host ")+me}.Concat(held.Values));
-                if(File.Exists(file))File.Replace(tmp,file,null);else File.Move(tmp,file);
+                Disk.Swap(tmp,file);
                 return true;
             }catch(IOException){}catch(UnauthorizedAccessException){}
             return false;
@@ -132,6 +132,8 @@ internal static partial class Native {
             int host;if(!int.TryParse(pid,out host)||host<=0)return 1;
             try{using(var p=Process.GetProcessById(host))p.WaitForExit();}catch(ArgumentException){}
             Rescue(path,host,TimeSpan.FromMinutes(10));
+            // The user can have added programs since this process started.
+            AppBook.Load();
             var apps=new List<Leaving>();
             Take(path,"quit "+host,apps);
             CloseAll(apps,TimeSpan.FromSeconds(5),TimeSpan.FromSeconds(3));
@@ -139,12 +141,17 @@ internal static partial class Native {
         }
         // The user ends the frame together with its apps. Called before the
         // frame closes. The first guard may be gone, so always start one.
-        internal static bool Quit(){
+        internal static bool Quit(IEnumerable<IntPtr> stay){
             if(file==null)return false;
             if(held.Count==0)return true;
+            Keep(stay);
             if(!Save(true))return false;
             if(Start())return true;
             Save();return false;
+        }
+        // These windows are only put back when the frame ends.
+        static void Keep(IEnumerable<IntPtr> stay){
+            foreach(var h in stay)if(held.ContainsKey(h))held[h]=RestoreOnly+Record(held[h]);
         }
         // A new launch must not attach to an app that is being closed. Each
         // one is marked separately, so that one stuck app holds up nothing.
@@ -159,7 +166,7 @@ internal static partial class Native {
         internal static bool AppClosing(int platform){
             bool found=false;
             foreach(var p in Process.GetProcesses())using(p)
-                try{found|=new Target{App=p.ProcessName}.Platform==platform&&Closing((uint)p.Id);}catch(InvalidOperationException){}
+                try{found|=new Target{App=p.ProcessName,Owner=platform<AppBook.First?null:AppBook.Owner(p.ProcessName,(uint)p.Id)}.Platform==platform&&Closing((uint)p.Id);}catch(InvalidOperationException){}
             return found;
         }
         sealed class Leaving {
@@ -208,7 +215,8 @@ internal static partial class Native {
                     try{
                         // Holding the handle keeps the process id from being reused.
                         candidate=Process.GetProcessById((int)a.Pid);var keep=candidate.Handle;
-                        if(new Target{App=candidate.ProcessName}.Platform>=0&&Same(a.H,a.Pid))a.App=candidate;
+                        int platform=new Target{App=candidate.ProcessName,Owner=AppBook.Owner(candidate.ProcessName,a.Pid)}.Platform;
+                        if(platform>=0&&Same(a.H,a.Pid))a.App=candidate;
                     }catch(Exception){}
                     finally{if(a.App==null&&candidate!=null)candidate.Dispose();}
                 }
@@ -280,7 +288,8 @@ internal static partial class Native {
                     try{Hold(new Target{H=(IntPtr)15,Pid=me},before);}catch(InvalidOperationException){refused=true;}
                 }
                 if(!refused||held.Count!=1||File.ReadAllLines(path)[1]!=Format(h,me,before))return false;
-                held[h]=RestoreOnly+held[h];
+                Keep(new[]{h,(IntPtr)15});Keep(new[]{h});
+                if(held.Count!=1||held[h]!=RestoreOnly+Format(h,me,before))return false;
                 if(!Save(true)||Take(path,null,deferQuit:true)!=null||!File.Exists(path))return false;
                 var lines=Take(path,"quit "+me,marked);
                 if(lines.Count!=1||!lines[0].StartsWith(RestoreOnly)||marked.Count!=1||marked[0].App!=null||

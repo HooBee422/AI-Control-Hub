@@ -15,7 +15,7 @@ using J=System.Collections.Generic.Dictionary<string,object>;
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly:System.Reflection.AssemblyTitle("AI中控台")]
 [assembly:System.Reflection.AssemblyProduct("AI中控台")]
-[assembly:System.Reflection.AssemblyVersion("0.7.17.0")]
+[assembly:System.Reflection.AssemblyVersion("0.8.11.0")]
 namespace AIRail {
 internal static class Program {
     [STAThread]
@@ -40,6 +40,7 @@ internal static class Program {
                     Native.AskToShow();
                     return 0;
                 }
+                AppBook.Load();
                 Native.Guard.Open(held);
                 var program=new Application();
                 var shell=new Rail(false);
@@ -129,6 +130,8 @@ internal static class Check {
             Test(Native.Layout.OnReturn(parent,guest,cover,wins[2].H)==Native.Layout.ReturnAction.Ignore&&
                 Native.Layout.OnReturn(parent,guest,guest,guest)==Native.Layout.ReturnAction.Ignore,
                 "no change for unrelated or already selected windows");
+            // Below the topmost helper windows of other programs.
+            foreach(var each in new[]{guest,cover,parent})Native.SetWindowPos(each,new IntPtr(1),0,0,0,0,0x213);
             Test(Native.SetWindowPos(cover,parent,0,0,0,0,0x213)&&Native.SetWindowPos(guest,cover,0,0,0,0,0x213)
                 &&Native.Dock.CanSwap(parent,cover)&&!Native.Dock.CanSwap(parent,guest),"never lower frame past an intervening window");
             Test(Native.SetWindowPos(guest,parent,0,0,0,0,0x213)&&Native.Dock.CanSwap(parent,guest)
@@ -143,6 +146,7 @@ internal static class Check {
                     try{
                         Native.Cloak(h,true);
                         Test(Native.Dock.CheckSwitchCycle(frame,h,name),name+" offscreen dock: park, stage, cancel, reselect, restore clip and both edges");
+                        if(name=="Muse")Test(Native.Dock.CheckOwnButtons(frame),"the own window buttons and top border of an added program are cut out, the icon beside them stays");
                     }finally{DestroyWindow(h);}
                 }
             }finally{DestroyWindow(frame);}
@@ -306,7 +310,11 @@ internal static class Check {
         var clock=Stopwatch.StartNew();
         await Rail.WaitForPage(15,delegate{probes++;return Task.FromResult(true);},none);
         Log("white page preparation ms "+clock.ElapsedMilliseconds+" samples "+probes);
-        Test(probes<=2,"a white theme cannot trigger an endless resample");
+        Test(probes>2&&clock.ElapsedMilliseconds<Rail.PaintLimit+250,"an empty page is waited for, but not for ever");
+        Func<int,int,int[]> page=(ink,seed)=>Enumerable.Range(0,1000).Select(i=>i<ink?i*37+seed:0xFFFFFF).ToArray();
+        Test(!Native.Dock.Painted(null,page(400,1),-1)&&Native.Dock.Painted(page(400,1),page(400,1),-1)&&!Native.Dock.Painted(page(400,1),page(400,2),-1)&&
+            !Native.Dock.Painted(page(10,1),page(10,1),-1)&&!Native.Dock.Painted(page(60,1),page(60,1),610)&&Native.Dock.Painted(page(0,1),page(0,1),1000),
+            "a page counts as painted once it is as full as before and stands still");
         var stuck=new TaskCompletionSource<bool>();
         var timeout=Rail.WaitForPage(1,()=>stuck.Task,none);
         Test(await Task.WhenAny(timeout,Task.Delay(700))==timeout,"a stalled pixel read cannot block a click");
@@ -335,7 +343,22 @@ internal static class Check {
         Test(Native.Layout.CheckRefusal(),"a shaped window is refused without showing or activating it");
         Test(Native.Layout.CheckActivePage(),"the page in view is hidden again if it resurfaces while the frame is away");
         Test(Native.Layout.CheckQuietTuck(),"a maximized window is taken over without showing or restoring it");
-        Test(Feed.CheckLatestRows(),"latest row per app plus running ones, past helper sessions, with names");
+        Test(Rail.CheckStaying(),"choose per app whether it ends with the frame, saved and shown in the tray menu");
+        Test(Covers.Check(),"remember where the buttons of a program are, or leave them alone if the user says so");
+        Test(Native.Caption.Check(),"find the window buttons of any program by shape, in light and dark, at four scales");
+        Test(AppBook.Check(),"added programs: list entries, own folder, packaged apps, names, limits, restart and banned shell");
+        Test(Rail.CheckAddApps(),"add, remove and restore programs in the rail, with their tasks and saved order");
+        Test(Rail.CheckTaskOrder(),"drag tasks to a place of their own, kept for the app's next conversation");
+        Test(Native.Layout.CheckAdded(),"an added program docks with any resizable window, but not a fixed dialog or a menu bar");
+        Test(Disk.Check(),"a settings file that is open elsewhere is saved a moment later");
+        Test(Rail.CheckEditor(),"Claude Code conversations belong to VS Code: rows, dot, alert, count, off switch and folder titles");
+        Test(Feed.CheckFolders(),"a conversation keeps the folder it was started in, also after a large jump or without it at the start");
+        Test(Rail.CheckRows(),"row counts survive a restart, bad values fall back to one, menus offer 1 to 5");
+        Test(Feed.CheckLatestRows(),"chosen number of rows per app plus running ones, past helper sessions, with names");
+        string talk="0199aaaa-1111-7222-8333-444455556666";
+        Func<int,string,string> rowLink=(feedId,id)=>new Activity(feedId,DateTime.Now){Id=id}.Link;
+        Test(rowLink(0,talk)=="codex://threads/"+talk&&rowLink(4,talk)=="workbuddy://chat/"+talk&&rowLink(1,talk)==null&&rowLink(3,talk)==null&&
+            rowLink(0,"")==null&&rowLink(0,"new?prompt=x")==null&&rowLink(4,talk+"?x=1")==null,"a row links to its own conversation, only with a plain id");
         Test(Feed.CheckLogTimes(),"order and age from log rows, long tasks block quitting, resumed chats once, open logs current, helpers left out");
         Test(Feed.CheckQuitScan(),"quit detects a running sixth session without a title and reports a locked record");
         Log("visible platforms: "+string.Join(",",Native.List(false).Select(t=>t.App)));
@@ -451,7 +474,14 @@ internal static class Check {
         emit("{'type':'assistant','message':{'stop_reason':'end_turn','content':[{'type':'text','text':'a result'}]}}");
         Test(a.Title=="cc test"&&a.Text=="a result"&&a.State=="已回复","Claude Code reply");
         emit("{'type':'user','entrypoint':'claude-vscode','message':{'content':'next'}}");
-        Test(a.Running&&Feed.Working(new[]{a}).Length==0,"a task in the editor does not hold up quitting");
+        Test(a.Running&&Feed.Working(new[]{a}).Length==0&&Feed.Working(new[]{a},true).Length==1,"a task in the editor holds up quitting only when the editor closes too");
+        Test(a.Link==null,"a row without a plain id has no link");a.Id="0199aaaa-1111-7222-8333-444455556666";
+        Test(a.Link=="vscode://anthropic.claude-code/open?session="+a.Id,"an editor conversation has its own link");
+        emit("{'type':'user','isCompactSummary':true,'message':{'content':'This session is being continued'}}");
+        emit("{'type':'user','timestamp':'2026-01-02T03:04:05Z','message':{'content':[{'type':'text','text':'<ide_opened_file>x</ide_opened_file>'},{'type':'text','text':'real one'}]}}");
+        Test(a.Title=="real one"&&a.Time.ToUniversalTime()==new DateTime(2026,1,2,3,4,5,DateTimeKind.Utc),"the title is what the user typed, the age is that of the row");
+        emit("{'type':'assistant','isApiErrorMessage':true,'message':{'stop_reason':'stop_sequence','content':[{'type':'text','text':'API Error'}]}}");
+        Test(a.State=="异常"&&!a.Running,"an API error ends the turn");
         emit("{'type':'user','entrypoint':'claude-desktop','message':{'content':'next'}}");
         Test(Feed.Working(new[]{a,new Activity(0,DateTime.Now){State="进行中"},new Activity(4,DateTime.Now){State="已回复"}}).SequenceEqual(new[]{2,0}),"ask before quitting only for apps at work");
         a=new Activity(4,DateTime.Now);
@@ -481,7 +511,7 @@ internal static class Check {
         live.Close();
         Log("closed");
         var feed=new Feed();var sw=Stopwatch.StartNew();
-        foreach(var x in feed.Scan())Log("local app #"+x.App+" "+x.State+" title chars="+x.Title.Length+" text chars="+x.Text.Length);
+        foreach(var x in feed.Scan())Log("local app #"+x.App+" "+x.State+" title chars="+x.Title.Length+" text chars="+x.Text.Length+" link="+(x.Link!=null));
         Log("scan ms="+sw.ElapsedMilliseconds);sw.Restart();
         Test(feed.Scan(includeClaude:false).Select(x=>x.App).Distinct().OrderBy(i=>i).SequenceEqual(new[]{0,1,3,4}),
             "sidebar skips Claude while quit checks retain the full feed");

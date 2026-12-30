@@ -11,6 +11,8 @@ internal sealed class Target {
     public IntPtr H;
     public uint Pid;
     public string App, Caption;
+    // Set while listing windows, when more than the process name is needed.
+    internal Extra Owner;
     public bool Alive { get { return H!=IntPtr.Zero && Native.Same(H,Pid); } }
     // Keep the Chromium input thread and its native paste/IME events intact.
     public bool NativeEditor { get { return Platform>=0&&Platform!=3; } }
@@ -23,7 +25,7 @@ internal sealed class Target {
             if(App.Equals("Muse.Root",StringComparison.OrdinalIgnoreCase)||App.Equals("Muse",StringComparison.OrdinalIgnoreCase)) return 3;
             if(App.Equals("WorkBuddy-app",StringComparison.OrdinalIgnoreCase)||App.Equals("WorkBuddy",StringComparison.OrdinalIgnoreCase)) return 4;
             if(App.Equals("Obsidian",StringComparison.OrdinalIgnoreCase))return 5;
-            return -1;
+            return Owner!=null?AppBook.IndexOf(Owner):AppBook.ByName(App);
         }
     }
 }
@@ -68,6 +70,20 @@ internal static partial class Native {
         IntPtr unused;
         return IsHungAppWindow(h)||(SendMessageTimeout(h,0,IntPtr.Zero,IntPtr.Zero,2,(uint)ms,out unused)==IntPtr.Zero&&IsWindow(h));
     }
+    // A program that is still starting answers now and then, but blocks for
+    // long in between, and everything done to its window waits with it. Let
+    // it calm down first. Never call this on the interface thread.
+    internal static bool Settle(Target t,int patience=4000){
+        try{using(var p=Process.GetProcessById((int)t.Pid))if(DateTime.Now-p.StartTime>TimeSpan.FromSeconds(60))return true;}
+        catch(Exception){return true;}
+        var clock=Stopwatch.StartNew();int calm=0;
+        while(clock.ElapsedMilliseconds<patience&&t.Alive){
+            calm=Stuck(t.H,20)?0:calm+1;
+            if(calm==5)return true;
+            System.Threading.Thread.Sleep(40);
+        }
+        return false;
+    }
     // Keep a window off screen until its first frame has been painted.
     internal static void Cloak(IntPtr h,bool on){int v=on?1:0;DwmSetWindowAttribute(h,13,ref v,4);}
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int how);
@@ -81,6 +97,7 @@ internal static partial class Native {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern IntPtr DefWindowProc(IntPtr h,int msg,IntPtr w,IntPtr l);
     internal static readonly int ShowRequest=RegisterWindowMessage("AI.Sidebar.55e4468b.show");
     internal static void AskToShow(){AllowSetForegroundWindow(-1);PostMessage(new IntPtr(0xFFFF),ShowRequest,IntPtr.Zero,IntPtr.Zero);}
     static readonly uint me=(uint)Process.GetCurrentProcess().Id;
@@ -88,18 +105,21 @@ internal static partial class Native {
     public static void Square(IntPtr h){int one=1; DwmSetWindowAttribute(h,33,ref one,4);}
     public static List<Target> List(bool others) {
         var result=new List<Target>();
-        var names=new Dictionary<uint,string>();
-        foreach(var proc in Process.GetProcesses())using(proc){
-            try{names[(uint)proc.Id]=proc.ProcessName;}catch{}
-        }
+        var names=new Dictionary<uint,string>();var owners=new Dictionary<uint,Extra>();
         EnumWindows(delegate(IntPtr h,IntPtr p){
             try {
                 if (!IsWindowVisible(h) || GetWindow(h,4)!=IntPtr.Zero || (GetWindowLong(h,-20)&0x80)!=0) return true;
                 uint id;GetWindowThreadProcessId(h,out id);
                 if(id==me || id==0) return true;
                 string name;
-                if(!names.TryGetValue(id,out name))return true;
+                if(!names.TryGetValue(id,out name))names[id]=name=AppBook.ProcessName(id);
+                if(name==null)return true;
                 var t=new Target{Pid=id,H=h,App=name};
+                if(t.Platform<0&&AppBook.Any){
+                    Extra owner;
+                    if(!owners.TryGetValue(id,out owner))owners[id]=owner=AppBook.Owner(name,id);
+                    t.Owner=owner;
+                }
                 if(!others && t.Platform<0)return true;
                 if(Guard.Closing(id))return true;
                 int cloak;
@@ -164,9 +184,16 @@ internal static partial class Native {
         Box r;GetClientRect(h,out r);XY pt=new XY();ClientToScreen(h,ref pt);return new Box(pt.X,pt.Y,pt.X+r.W,pt.Y+r.H);
     }
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder name,int n);
+    [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr h);
+    internal static string TitleOf(IntPtr h){var s=new StringBuilder(400);GetWindowText(h,s,s.Capacity);return s.ToString();}
     public static bool Supported(Target app){
-        if(app==null||app.Platform<0||app.Platform>5||!app.Alive)return false;
+        if(app==null||app.Platform<0||!app.Alive)return false;
         var name=new StringBuilder(90);GetClassName(app.H,name,name.Capacity);
+        // An added program can have any kind of window. Sign-in and other
+        // fixed dialogs stay as they are, and a menu bar would be cut off.
+        if(app.Platform>=AppBook.First)
+            return (Style(app.H)&0x50000)!=0&&(Style(app.H)&0x40000000)==0&&(ExStyle(app.H)&0x80)==0&&GetMenu(app.H)==IntPtr.Zero&&
+                name.ToString()!="ApplicationFrameWindow";
         return app.Platform==3 ? name.ToString()=="WinUIDesktopWin32WindowClass" && (ExStyle(app.H)&0x80)==0 : name.ToString()=="Chrome_WidgetWin_1";
     }
     public static void Standalone(Target app){
@@ -202,11 +229,11 @@ internal static partial class Native {
         Entry active;
         // One dock per platform. Parking an app must not involve its parent
         // window, or the app would be destroyed together with this frame.
-        readonly Dock[] docks=new Dock[6];
+        readonly Dock[] docks=new Dock[AppBook.All];
         readonly Func<int> rightInset;
-        internal Layout(Action queueLayout=null,Func<int> rightInset=null,Action<Dock.TipShape> drawTip=null){
+        internal Layout(Action queueLayout=null,Func<int> rightInset=null,Action<Dock.TipShape> drawTip=null,Action<int,int> headerColor=null,Action<int> unknown=null,Func<System.Windows.Media.Brush> filler=null){
             this.rightInset=rightInset;
-            for(int i=0;i<docks.Length;i++)docks[i]=new Dock(queueLayout,rightInset,i==0?drawTip:null);
+            for(int i=0;i<docks.Length;i++)docks[i]=new Dock(queueLayout,rightInset,i==0?drawTip:null){HeaderColor=headerColor,Unknown=unknown,Filler=filler};
         }
         internal static int BodyWidth(int width,int left,Func<int> right){
             return Math.Max(0,width-left-(right==null?0:right()));
@@ -262,9 +289,11 @@ internal static partial class Native {
         internal void TuckAgain(Target t){DockFor(t).TuckAgain();}
         // Hide the docked apps and let the guard process close them. False
         // if it is not available, so that the caller restores them instead.
-        internal bool Quit(){
-            if(!Guard.Quit())return false;
-            foreach(var dock in docks)if(dock.Live)ShowWindowAsync(dock.Target.H,0);
+        internal bool Quit(Func<int,bool> stays){
+            // The guard gives the windows of these apps back to the desktop.
+            var keep=Managed.Where(t=>stays(t.Platform)).Select(t=>t.H).ToArray();
+            if(!Guard.Quit(keep))return false;
+            foreach(var dock in docks)if(dock.Live&&!keep.Contains(dock.Target.H))ShowWindowAsync(dock.Target.H,0);
             return true;
         }
         // Chromium can leave its Direct3D presentation window at a stale screen
@@ -432,12 +461,16 @@ internal static partial class Native {
             ClearCovered();
         }
         Entry behind;
+        // Its window is on the way in or out, or the program does not answer.
+        internal bool Blocked(Target t){return t.NativeWindow&&docks[t.Platform].Moving||Stuck(t.H,SwitchProbeMs);}
+        internal System.Threading.Tasks.Task Moved(Target t){return t.NativeWindow?docks[t.Platform].Moved():System.Threading.Tasks.Task.FromResult(0);}
+        internal void LookAgain(int id){docks[id].LookAgain();}
         internal System.Threading.Tasks.Task<bool> CheckFirstPaint(Target t){return DockFor(t).CheckFirstPaint();}
         internal int Prime(IntPtr parent,Target t,int x){
             if(t==null||!t.Alive||t.H==Current||IsIconic(parent)||!IsWindowVisible(parent))return 0;
             if(t.NativeWindow){
                 var dock=DockFor(t);
-                return dock.Prime(parent,t,x)?(t.Platform==3?44:15):0;
+                return dock.Prime(parent,t,x,Floating.Active&&Floating.Live?Floating.Target.H:IntPtr.Zero)?8:0;
             }
             // Only expose a slot under a current top-level client. Embedded to
             // embedded switches already complete in a single paint.
@@ -549,6 +582,11 @@ internal static partial class Native {
             if(e.slot!=IntPtr.Zero&&IsWindow(e.slot))DestroyWindow(e.slot);
             if(e==active)active=null;
             map.Remove(h);return true;
+        }
+        // Let go of a window that its app has hidden, and leave it hidden.
+        internal bool Discard(Target t){
+            foreach(var dock in docks)if(dock.Target!=null&&t.H==dock.Target.H)return dock.Restore(true);
+            return true;
         }
         public bool ReleaseOne(Target t){
             foreach(var dock in docks)if(dock.Target!=null&&t.H==dock.Target.H)return dock.Restore();

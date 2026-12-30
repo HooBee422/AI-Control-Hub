@@ -4,7 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 
-// Every window of the six apps belongs to the frame. One per app is docked,
+// Every window of the apps in the rail belongs to the frame. One per app is docked,
 // also before its page is first opened. The others (a second window, or one
 // that cannot be docked) are only hidden and shown together with the frame.
 namespace AIRail {
@@ -61,6 +61,25 @@ internal static partial class Native {
                 return IsWindowVisible(spare)&&IsWindowVisible(dialog)&&!IsWindowVisible(parked)&&layout.extras.Count==0&&layout.Holds(2);
             }finally{layout.Restore();foreach(var h in new[]{dialog,spare,parked,host})DestroyWindow(h);}
         }
+        [DllImport("user32.dll")] static extern IntPtr CreateMenu();
+        [DllImport("user32.dll")] static extern bool SetMenu(IntPtr h,IntPtr menu);
+        internal static bool CheckAdded(){
+            // Not 0x80: a tool window is never a main window.
+            Func<int,IntPtr> make=style=>NewWindow(0x08000000,"STATIC","Added Test",style,-30000,-30000,640,490,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+            IntPtr host=Fake(0x00CF0000,IntPtr.Zero),main=make(0x00CF0000),login=make(0x00C80000),menu=make(0x00CF0000);
+            var layout=new Layout();
+            try{
+                int id=AppBook.Add(new Extra{Name="Added",Exe="AddedTest",Launch="x"},new string[0]);
+                Func<IntPtr,Target> of=h=>new Target{App="AddedTest",H=h,Pid=me};
+                SetMenu(menu,CreateMenu());
+                if(id!=AppBook.First||!Supported(of(main))||Supported(of(login))||Supported(of(menu)))return false;
+                if(!layout.Tuck(host,of(main))||!layout.Holds(id)||layout.Tuck(host,of(login)))return false;
+                return layout.ReleaseOne(of(main))&&!layout.Holds(id);
+            }finally{
+                layout.Restore();foreach(var h in new[]{main,login,menu,host})DestroyWindow(h);
+                System.IO.File.Delete(AppBook.FilePath);AppBook.Load();
+            }
+        }
         // A shaped window is refused without showing or activating it.
         internal static bool CheckRefusal(){
             IntPtr host=Fake(0x00CF0000,IntPtr.Zero),shaped=Fake(0x00CF0000,IntPtr.Zero);
@@ -92,18 +111,25 @@ internal sealed partial class Rail {
     void Adopt(IEnumerable<Target> open,bool leaving){
         if(preview||closing||!ready||pendingPage!=null)return;
         if(!leaving&&(!IsVisible||WindowState==WindowState.Minimized||sizeMove||held!=null||sizingRail||UsingFolders||!Native.LeftButtonUp()))return;
-        for(int i=0;i<names.Length;i++){
+        foreach(int i in order){
             // A launch in progress places its own window.
-            if(layout.Holds(i)||(!leaving&&i==waiting))continue;
-            var t=chosen[i]!=null&&chosen[i].Alive?chosen[i]:open.FirstOrDefault(o=>o.Platform==i&&Native.Supported(o));
+            if(layout.Holds(i)||(!leaving&&(i==waiting||i==settling)))continue;
+            var t=chosen[i]!=null&&chosen[i].Alive?chosen[i]:Best(open.Where(o=>o.Platform==i&&Native.Supported(o)),i);
             if(t==null||t.Platform!=i||!Native.Supported(t))continue;
             if(!leaving&&t.H==Native.GetForegroundWindow()){
                 // In use right now: put the frame around it, do not hide it.
                 if(!offered.Add(t.H))continue;
                 chosen[i]=t;Switch(i);return;
             }
+            // This may be a start window that the app replaces in a moment.
+            if(!leaving&&JustLaunched(i,15))continue;
             if(layout.Tuck(hwnd,t))chosen[i]=t;
         }
+    }
+    // Helpers of an added program can have windows too. Prefer its own.
+    static Target Best(IEnumerable<Target> open,int id){
+        var e=AppBook.At(id);
+        return e==null?open.FirstOrDefault():open.OrderByDescending(t=>Native.Supported(t)).ThenByDescending(t=>string.Equals(t.App,e.Exe,StringComparison.OrdinalIgnoreCase)).FirstOrDefault();
     }
     bool gathered;
     void Gather(){
@@ -111,7 +137,8 @@ internal sealed partial class Rail {
         // Runs while the frame is closing. An error here would end the program
         // and put every window back on the desktop.
         try{
-            var open=Native.List(false);
+            // A removed app is the user's own business again.
+            var open=Native.List(false).Where(t=>order.Contains(t.Platform)).ToList();
             Adopt(open,true);
             // Also a window that the user bound to a page by hand.
             layout.Stow(open.Concat(chosen.Where(t=>t!=null)));

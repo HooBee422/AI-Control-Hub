@@ -42,19 +42,30 @@ internal sealed partial class Rail : Window {
     // The docked window lies above the frame, and so above the dialogs of the
     // frame too once it is clicked. They would seem to have vanished, while
     // the frame does not respond. Any other program may still cover them.
+    bool dialogNear;
+    int dialogs;
     void ShowAbove(Window dialog){
-        dialog.Topmost=true;
+        dialog.Topmost=true;dialogs++;dialogNear=true;
         var watch=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(120)};
-        watch.Tick+=delegate{
+        Action look=delegate{
             var fg=Native.GetForegroundWindow();if(fg==IntPtr.Zero)return;
             bool near=Native.Ours(fg)||layout.Floating.Active&&fg==layout.Current;
+            // Coming back from another program the frame has to come along.
             if(near)layout.Floating.OverFrame();
+            dialogNear=near;
             if(near==dialog.Topmost)return;
             dialog.Topmost=near;
             if(!near)Native.PutBelow(new System.Windows.Interop.WindowInteropHelper(dialog).Handle,fg);
         };
+        watch.Tick+=delegate{look();};
         dialog.ContentRendered+=delegate{dialog.Activate();layout.Floating.OverFrame();watch.Start();};
-        dialog.Closed+=delegate{watch.Stop();};
+        dialog.Activated+=delegate{if(watch.IsEnabled)look();};
+        dialog.Closed+=async delegate{
+            watch.Stop();
+            // The frame is activated once more after this.
+            await Task.Delay(300);
+            if(--dialogs==0)dialogNear=false;
+        };
     }
     void OpenMenu(ContextMenu menu){
         menu.Closed+=delegate{

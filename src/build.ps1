@@ -11,7 +11,7 @@ if ((Get-Item -LiteralPath $build).LinkType) { throw 'Unexpected build link' }
 $refs = @('/r:System.dll','/r:System.Core.dll','/r:System.Xaml.dll','/r:System.Web.Extensions.dll',"/r:$fw\WPF\PresentationFramework.dll","/r:$fw\WPF\PresentationCore.dll","/r:$fw\WPF\WindowsBase.dll","/r:$fw\WPF\UIAutomationClient.dll","/r:$fw\WPF\UIAutomationTypes.dll")
 $argsBuild = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',"/win32manifest:$PSScriptRoot\rail.manifest") + $refs + @("$PSScriptRoot\Desktop.cs","$PSScriptRoot\Dock.cs","$PSScriptRoot\Guard.cs","$PSScriptRoot\Tray.cs","$PSScriptRoot\Bound.cs","$PSScriptRoot\InputPosition.cs","$PSScriptRoot\Activity.cs","$PSScriptRoot\Completions.cs","$PSScriptRoot\OtherFeeds.cs","$PSScriptRoot\Rail.cs","$PSScriptRoot\AppOrder.cs","$PSScriptRoot\TaskRows.cs","$PSScriptRoot\TaskOrder.cs","$PSScriptRoot\AppBook.cs","$PSScriptRoot\AddApps.cs","$PSScriptRoot\StayOpen.cs","$PSScriptRoot\Caption.cs","$PSScriptRoot\Covers.cs","$PSScriptRoot\Editor.cs","$PSScriptRoot\SidebarWidth.cs","$PSScriptRoot\Program.cs")
 $argsBuild+=@('/r:System.Windows.Forms.dll','/r:System.Drawing.dll',"$PSScriptRoot\Folders.cs")
-$argsBuild+=@("$PSScriptRoot\Transcript.cs","$PSScriptRoot\ProjectFacts.cs","$PSScriptRoot\ChatPrivacy.cs","$PSScriptRoot\AiSummary.cs","$PSScriptRoot\Handoff.cs")
+$argsBuild+=@("$PSScriptRoot\Transcript.cs","$PSScriptRoot\ProjectFacts.cs","$PSScriptRoot\ChatPrivacy.cs","$PSScriptRoot\Handoff.cs")
 foreach($i in 0..5){$argsBuild+="/resource:$root\icons\$i.png,logo$i"}
 Push-Location -LiteralPath $build
 try {

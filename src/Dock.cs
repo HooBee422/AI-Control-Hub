@@ -909,16 +909,20 @@ internal static partial class Native {
         internal static bool CanSwap(IntPtr frame,IntPtr guest){
             return guest!=IntPtr.Zero&&GetWindow(frame,NextWindow)==guest;
         }
+        bool OverHost(){
+            int n=0;
+            for(var w=GetWindow(Target.H,NextWindow);w!=IntPtr.Zero&&n++<2000;w=GetWindow(w,NextWindow))if(w==host)return true;
+            return false;
+        }
+        // Whether the frame may stay where it is while a dialog of it comes up.
+        internal bool Settled {get{return !working&&Active&&!hidden&&Live&&IsWindowVisible(Target.H)&&!IsIconic(Target.H)&&OverHost();}}
         // A dialog of the frame takes the frame along to the front, over the
         // docked window. The frame is disabled then, so Front does not help.
         internal void OverFrame(){
             if(working||!Active||hidden||!Live||IsIconic(host)||!IsWindowVisible(host))return;
             var h=Target.H;
             if(!IsWindowVisible(h)||IsIconic(h))return;
-            Func<bool> done=delegate{
-                for(var w=GetWindow(h,NextWindow);w!=IntPtr.Zero;w=GetWindow(w,NextWindow))if(w==host)return true;
-                return false;
-            };
+            Func<bool> done=OverHost;
             if(done()||Stuck(h,SwitchProbeMs))return;
             working=true;
             try{

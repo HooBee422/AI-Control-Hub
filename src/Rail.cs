@@ -177,7 +177,7 @@ internal sealed partial class Rail : Window {
             var fallback=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1.5)};
             fallback.Tick+=delegate{fallback.Stop();Reveal();};fallback.Start();
             if(!ShowActivated)return;
-            timer.Tick+=Tick;timer.Start();CheckCompletions();RefreshFolders();
+            timer.Tick+=Tick;timer.Start();CheckCompletions();RefreshFolders();WatchCard(LastAttachment());
         };
         ContentRendered+=delegate{Reveal();};
         outer.SizeChanged+=delegate{FitFolders();ApplyWidth();QueueResize();};
@@ -227,6 +227,12 @@ internal sealed partial class Rail : Window {
                 CaptionLater();handled=true;return Native.DefWindowProc(window,code,new IntPtr(1),l);
             }
             captionOn=w!=IntPtr.Zero;
+        }
+        // WM_WINDOWPOSCHANGING. Opening or clicking a dialog also lifts its owner,
+        // over the docked window, which blinks until it is lifted again.
+        if(code==0x46&&dialogNear&&l!=IntPtr.Zero&&layout.Floating.Settled){
+            int at=IntPtr.Size*2+16,flags=System.Runtime.InteropServices.Marshal.ReadInt32(l,at);
+            if((flags&4)==0)System.Runtime.InteropServices.Marshal.WriteInt32(l,at,flags|4);
         }
         if(code==Native.ShowRequest){Bring();handled=true;return IntPtr.Zero;}
         if(code==Enter){FinishWidth(false);FinishFolderDrag(false);CancelPage();sizeMove=true;}

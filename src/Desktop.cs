@@ -152,6 +152,13 @@ internal static partial class Native {
     // Directly below another window, without activating either.
     internal static void PutBelow(IntPtr h,IntPtr above){SetWindowPos(h,above,0,0,0,0,0x13);}
     internal static bool Ours(IntPtr h){uint pid;GetWindowThreadProcessId(h,out pid);return pid==(uint)System.Diagnostics.Process.GetCurrentProcess().Id;}
+    // A new height around the same middle, in a single move.
+    internal static void Stretch(IntPtr h,double height){
+        Box r;if(!GetWindowRect(h,out r))return;
+        int tall=(int)Math.Round(height*GetDpiForWindow(h)/96.0),top=r.T-(tall-r.H)/2;
+        var n=Inside(new Box(r.L,top,r.R,top+tall),Work(h));
+        SetWindowPos(h,IntPtr.Zero,n.L,n.T,n.W,n.H,0x14);
+    }
     internal static void KeepOnScreen(IntPtr h){
         Box r;if(!GetWindowRect(h,out r))return;
         var n=Inside(r,Work(h));

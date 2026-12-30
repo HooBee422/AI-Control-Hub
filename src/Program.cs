@@ -15,7 +15,7 @@ using J=System.Collections.Generic.Dictionary<string,object>;
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly:System.Reflection.AssemblyTitle("AI中控台")]
 [assembly:System.Reflection.AssemblyProduct("AI中控台")]
-[assembly:System.Reflection.AssemblyVersion("0.8.35.0")]
+[assembly:System.Reflection.AssemblyVersion("0.8.37.0")]
 namespace AIRail {
 internal static class Program {
     [STAThread]
@@ -447,7 +447,6 @@ internal static class Check {
         Test(Feed.CheckRedaction(),"hide quoted and spoken passwords, full keys and grouped numbers, keep dates and sizes");
         Test(Feed.CheckProjectFacts(),"find the project folder and files changed during a conversation");
         Test(Feed.CheckChatReader(),"read visible conversation turns from the selected local log");
-        Test(AiSummary.Check(),"bounded prompt, quoting and refusal of error text for the handoff summary");
         Test(ChatPrivacy.Check(),"mask sensitive values without flattening chat text");
         Test(Rail.CheckHandoff(),"chat actions, app routing, scope, editable preview and Markdown");
         Test(Feed.VerifyCompletions(),"ignore history and tool records, detect each reply once across startup and split UTF-8 rows");

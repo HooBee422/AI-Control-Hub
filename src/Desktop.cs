@@ -149,6 +149,9 @@ internal static partial class Native {
         int l=work.L+(work.W-w)/2,t=work.T+(work.H-h)/2;
         return new Box(l,t,l+w,t+h);
     }
+    // Directly below another window, without activating either.
+    internal static void PutBelow(IntPtr h,IntPtr above){SetWindowPos(h,above,0,0,0,0,0x13);}
+    internal static bool Ours(IntPtr h){uint pid;GetWindowThreadProcessId(h,out pid);return pid==(uint)System.Diagnostics.Process.GetCurrentProcess().Id;}
     internal static void KeepOnScreen(IntPtr h){
         Box r;if(!GetWindowRect(h,out r))return;
         var n=Inside(r,Work(h));

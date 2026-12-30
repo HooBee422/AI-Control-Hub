@@ -67,9 +67,9 @@ internal sealed partial class Rail {
         }
         return menu;
     }
-    void ShowRowMenu(UIElement owner,int app){
-        var menu=RowMenu(app);
-        menu.PlacementTarget=owner;menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom;menu.IsOpen=true;
+    void ShowRowMenu(UIElement owner,int app,Activity row=null){
+        var menu=row!=null&&row.LogPath!=null?ChatMenu(row):RowMenu(app);
+        menu.PlacementTarget=owner;menu.Placement=row==null?System.Windows.Controls.Primitives.PlacementMode.Bottom:System.Windows.Controls.Primitives.PlacementMode.MousePoint;OpenMenu(menu);
     }
 #if TEST
     internal static bool CheckRows(){

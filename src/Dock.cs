@@ -909,6 +909,26 @@ internal static partial class Native {
         internal static bool CanSwap(IntPtr frame,IntPtr guest){
             return guest!=IntPtr.Zero&&GetWindow(frame,NextWindow)==guest;
         }
+        // A dialog of the frame takes the frame along to the front, over the
+        // docked window. The frame is disabled then, so Front does not help.
+        internal void OverFrame(){
+            if(working||!Active||hidden||!Live||IsIconic(host)||!IsWindowVisible(host))return;
+            var h=Target.H;
+            if(!IsWindowVisible(h)||IsIconic(h))return;
+            Func<bool> done=delegate{
+                for(var w=GetWindow(h,NextWindow);w!=IntPtr.Zero;w=GetWindow(w,NextWindow))if(w==host)return true;
+                return false;
+            };
+            if(done()||Stuck(h,SwitchProbeMs))return;
+            working=true;
+            try{
+                Lift(h);
+                // Windows can refuse that. Exchange the two instead.
+                if(done())return;
+                if(!CanSwap(host,h))SetWindowPos(h,host,0,0,0,0,StackOnly);
+                if(CanSwap(host,h))SetWindowPos(host,h,0,0,0,0,StackOnly);
+            }finally{working=false;}
+        }
         internal void Uncover(){Front(false);}
         internal void Raise(){
             if(Active&&Live&&GetForegroundWindow()==Target.H){FollowGuest();return;}

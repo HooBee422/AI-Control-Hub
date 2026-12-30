@@ -93,7 +93,7 @@ internal sealed partial class Rail {
     void ShowAddApps(){
         if(preview||closing)return;
         var dialog=new AddDialog(this){Owner=this};
-        dialog.ShowDialog();
+        ShowAbove(dialog);dialog.ShowDialog();
     }
     sealed class AddDialog:Window {
         readonly Rail rail;

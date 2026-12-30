@@ -12,6 +12,8 @@ internal sealed class Activity {
     public int App;
     public DateTime Time;
     public string Title="",Text="",State="",Source="",Id="",Folder="";
+    // Bound to the scanned file, never looked up again by title or list position.
+    internal string LogPath;
     public bool Running {get {return State=="进行中"||State=="有活动"||State=="排队中";}}
     public string Tone {get{return Running?"#1470CC":(State=="已回复"||State=="已完成")?"#188467":State=="已中断"||State=="异常"||State=="失败"?"#B55A2E":"#757B84";}}
     public Activity(int app,DateTime time){ App=app;Time=time; }
@@ -234,7 +236,7 @@ internal sealed partial class Feed {
     Activity Read(FileInfo file,int kind) {
         Saved last;cache.TryGetValue(file.FullName,out last);
         if(last!=null&&last.Stamp==file.LastWriteTimeUtc&&last.Bytes==file.Length)return last.Item;
-        var a=new Activity(kind,file.LastWriteTime);
+        var a=new Activity(kind,file.LastWriteTime){LogPath=file.FullName};
         using(var input=new FileStream(file.FullName,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
             long length=Math.Min(file.Length,input.Length);
             if(kind==4||kind==2)a.Id=Path.GetFileNameWithoutExtension(file.Name);
@@ -428,6 +430,15 @@ internal sealed partial class Feed {
             File.Delete(Path.Combine(day.FullName,"rollout-test-other.jsonl"));
             rows=list();
             if(rows.Length!=1||rows[0].Title!="later"||Math.Abs((rows[0].Time.ToUniversalTime()-now.AddMinutes(-30)).TotalSeconds)>1)return false;
+            bool partial;
+            var selected=ReadChat(rows[0],out partial);
+            if(selected.Count!=2||selected[0].Text!="later"||selected[1].Text!="reply")return false;
+            // The part before it was resumed belongs to the same conversation.
+            string before=Path.Combine(day.FullName,"rollout-2020-01-01T00-00-00-"+id+".jsonl"),after=Path.Combine(day.FullName,"rollout-2020-01-02T00-00-00-"+id+"_"+id+".jsonl");
+            File.WriteAllText(before,head(id,9)+ask(9,"first"));File.WriteAllText(after,head(id,8)+ask(8,"second"));
+            selected=ReadChat(new Activity(0,now){LogPath=after,Id=id},out partial);
+            File.Delete(before);File.Delete(after);
+            if(string.Join("|",selected.Select(l=>l.Text))!="first|second")return false;
             string open=Path.Combine(day.FullName,"rollout-test-open.jsonl");
             var bytes=Encoding.UTF8.GetBytes(head(id.Replace('7','6'),5)+ask(4,"open"));
             using(var writer=new FileStream(open,FileMode.Create,FileAccess.Write,FileShare.ReadWrite)){

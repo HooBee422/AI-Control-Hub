@@ -35,7 +35,34 @@ internal sealed partial class Rail : Window {
     readonly ScrollViewer directoryScroll=new ScrollViewer{HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
     int folderPreferred=StandardFolders;
     bool folderFolded,folderSizing,folderDialog,folderMenu,folderReady,folderReadBlocked;
-    bool UsingFolders {get{return folderSizing||folderDialog||folderMenu;}}
+    bool UsingFolders {get{return folderSizing||folderDialog||folderMenu||MenuOpen;}}
+    // A menu closes as soon as another window gets the focus, so the docked
+    // one has to wait until every menu of the frame is closed.
+    static bool MenuOpen {get{return InputManager.Current.IsInMenuMode;}}
+    // The docked window lies above the frame, and so above the dialogs of the
+    // frame too once it is clicked. They would seem to have vanished, while
+    // the frame does not respond. Any other program may still cover them.
+    void ShowAbove(Window dialog){
+        dialog.Topmost=true;
+        var watch=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(120)};
+        watch.Tick+=delegate{
+            var fg=Native.GetForegroundWindow();if(fg==IntPtr.Zero)return;
+            bool near=Native.Ours(fg)||layout.Floating.Active&&fg==layout.Current;
+            if(near)layout.Floating.OverFrame();
+            if(near==dialog.Topmost)return;
+            dialog.Topmost=near;
+            if(!near)Native.PutBelow(new System.Windows.Interop.WindowInteropHelper(dialog).Handle,fg);
+        };
+        dialog.ContentRendered+=delegate{dialog.Activate();layout.Floating.OverFrame();watch.Start();};
+        dialog.Closed+=delegate{watch.Stop();};
+    }
+    void OpenMenu(ContextMenu menu){
+        menu.Closed+=delegate{
+            QueueResize();
+            if(taskRefreshDeferred&&!tasks.IsMouseOver&&!closing){taskRefreshDeferred=false;PaintTasks();}
+        };
+        menu.IsOpen=true;
+    }
     double FolderWidth {get{return double.IsNaN(folderRail.Width)?0:folderRail.Width;}}
     int FolderPixels(){return hwnd==IntPtr.Zero?0:(int)Math.Round(FolderWidth*Native.GetDpiForWindow(hwnd)/96.0);}
     static string PinFile {

@@ -109,6 +109,8 @@ internal sealed partial class Rail {
             if(!w.AddApp(new Extra{Name="VS Code",Exe="Code",Launch="x"}))return false;
             int id=EditorId();
             if(!w.EditorTasks||Host(Claude)!=id||w.Listed(new[]{row}).Length!=1)return false;
+            if(!w.Destinations(1).Contains(id)||w.Destinations(1).Contains(Claude)||
+                w.Destinations(Claude).Contains(id)||Recipient(id)!="Claude Code")return false;
             // The page of the desktop app is not needed, and shows nothing of it.
             w.records=new[]{row};w.PaintTasks();w.SyncLaunchers();
             if(!System.Windows.Automation.AutomationProperties.GetName(w.launchers[id].Button).Contains("进行中")||

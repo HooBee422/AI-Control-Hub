@@ -402,7 +402,7 @@ internal sealed partial class Rail : Window {
         var reset=new MenuItem{Header="恢复自动识别"};reset.Click+=delegate{if(chosen[i]!=null&&!layout.ReleaseOne(chosen[i]))return;chosen[i]=null;if(i==selected)ClearActive();RefreshAsync(false);PaintApps();};menu.Items.Add(reset);
         menu.Items.Add(new Separator());
         var remove=new MenuItem{Header="从左栏移除 "+names[i]};remove.Click+=delegate{RemoveApp(i);};menu.Items.Add(remove);
-        menu.PlacementTarget=apps;menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Right;menu.IsOpen=true;
+        menu.PlacementTarget=apps;menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Right;OpenMenu(menu);
     }
     int waiting=-1;
     // The app that was really started, not just looked for.
@@ -567,6 +567,7 @@ internal sealed partial class Rail : Window {
                     Native.Standalone(current);
                     if(i>=AppBook.First)Notice(names[i]+" 这个窗口不能嵌入，已单独打开");
                 }
+                RemindPaste(i);
                 if(launching>=0)SyncLauncher(launching);
                 return;
             }
@@ -625,7 +626,7 @@ internal sealed partial class Rail : Window {
             if(previous>=0&&previous!=i)SyncLauncher(previous);
             if(launching>=0&&launching!=previous&&launching!=i)SyncLauncher(launching);
             SyncLauncher(i);
-            if(onSelected!=null&&version==pageVersion)onSelected();
+            if(version==pageVersion){RemindPaste(i);if(onSelected!=null)onSelected();}
         }catch(Exception ex){Notice(ex.Message,12);if(current.Alive&&!layout.Has(current.H)){if(current.Platform==4&&Native.IsIconic(current.H)){try{using(var instance=Process.Start(LaunchInfo(4))){} }catch{}}else Native.Standalone(current);}}
         finally{if(version==pageVersion){settling=-1;ShowSelection(-1);if(selected!=i)canvas.Background=backdrop;CancelPage();}}
     }
@@ -655,7 +656,7 @@ internal sealed partial class Rail : Window {
         }
     }
     void Help(){
-        MessageBox.Show(this,"点击应用即可接入或切换。按住左侧图标上下拖动可排序，松手后自动保存。拖到侧栏外松手可取消。六个应用都保留自己的窗口，自动贴合内容区。请从最上方标题栏拖动。点“应用”右边的加号可添加电脑上已安装的软件，右键图标可从左栏移除。右键图标可取消“退出中控台时一起关闭”，这样退出中控台后它会继续运行。登录窗口等不能嵌入的窗口会单独打开。Claude 默认使用桌面端。右键平台可换绑窗口，比如运行 Claude Code 的终端。绑定只在本次有效。\n\n拖动侧栏右边缘可调宽窄，双击恢复默认宽度。左上角可收起或展开，保留上次宽度。六个应用已打开的窗口都会自动收进中控台，不用逐个点。最小化或点关闭按钮收到右下角托盘时，它们的所有窗口一起隐藏，点托盘图标可恢复。右键托盘图标选“退出”，会关闭本次接入过、并且勾选了一起关闭的应用，正在运行的任务也会停止。检测到任务还在运行时会先问你，但记录可能延迟，不保证每次都能发现。应用若询问是否保存，会把窗口显示出来等你处理。中控台意外关闭时，后台会自动把窗口还原。\n\n右侧点文件夹名称可直接打开，点箭头逐层展开。按 + 选择常用文件夹，也可以把文件夹或其快捷方式拖到右栏。右键可固定、移除或调整常用顺序。右键本机项目文件夹，选择“在此新建 Codex 聊天”，将用这个文件夹的绝对路径打开新聊天，不会自动发送消息。\n\n蓝点表示收到新回复或本机任务已完成，点击对应应用会清除蓝点。仅检测启动后的本机任务状态。Claude 不显示蓝点。Obsidian 不读取笔记，也不显示任务提醒。\n\n开启摘要后显示最近 7 天的本机记录，包括 Codex、反重力和 WorkBuddy，不显示 Claude Code。每个应用默认显示最近一个对话，点“近期任务”旁边的“数量”，或右键某一条，可改成 1 到 5 个。进行中的都会显示，并排在最上面。上下拖动某一条可以固定它的位置，“数量”菜单里可恢复按时间排序。Muse 显示派发到这台电脑的任务，若没有，则只提示会话是否更新。点击 Codex 和 WorkBuddy 的条目会直接打开那个对话。反重力和 Muse 没有提供这种入口，只能切回应用。\n\n有活动表示最近有新步骤，已回复表示出现了答复，两者都不能证明任务成功。记录可能延迟或不全。摘要可能包含私人信息，录屏前可关闭。隐藏后停止生成摘要，蓝点仍在本机检查新任务状态，不保存对话副本、不上传。","使用说明",MessageBoxButton.OK,MessageBoxImage.Information);
+        MessageBox.Show(this,"点击应用即可接入或切换。按住左侧图标上下拖动可排序，松手后自动保存。拖到侧栏外松手可取消。六个应用都保留自己的窗口，自动贴合内容区。请从最上方标题栏拖动。点“应用”右边的加号可添加电脑上已安装的软件，右键图标可从左栏移除。右键图标可取消“退出中控台时一起关闭”，这样退出中控台后它会继续运行。登录窗口等不能嵌入的窗口会单独打开。Claude 默认使用桌面端。右键平台可换绑窗口，比如运行 Claude Code 的终端。绑定只在本次有效。\n\n拖动侧栏右边缘可调宽窄，双击恢复默认宽度。左上角可收起或展开，保留上次宽度。六个应用已打开的窗口都会自动收进中控台，不用逐个点。最小化或点关闭按钮收到右下角托盘时，它们的所有窗口一起隐藏，点托盘图标可恢复。右键托盘图标选“退出”，会关闭本次接入过、并且勾选了一起关闭的应用，正在运行的任务也会停止。检测到任务还在运行时会先问你，但记录可能延迟，不保证每次都能发现。应用若询问是否保存，会把窗口显示出来等你处理。中控台意外关闭时，后台会自动把窗口还原。\n\n右侧点文件夹名称可直接打开，点箭头逐层展开。按 + 选择常用文件夹，也可以把文件夹或其快捷方式拖到右栏。右键可固定、移除或调整常用顺序。右键本机项目文件夹，选择“在此新建 Codex 聊天”，将用这个文件夹的绝对路径打开新聊天，不会自动发送消息。\n\n蓝点表示收到新回复或本机任务已完成，点击对应应用会清除蓝点。仅检测启动后的本机任务状态。Claude 桌面端不显示蓝点。Obsidian 不读取笔记，也不显示任务提醒。\n\n开启摘要后显示最近 7 天的本机记录，包括 Codex、反重力、WorkBuddy 和 VS Code 里的 Claude Code。每个应用默认显示最近一个对话，点“近期任务”旁边的“数量”，或右键某一条，可改成 1 到 5 个。进行中的都会显示，并排在最上面。上下拖动某一条可以固定它的位置，“数量”菜单里可恢复按时间排序。Muse 显示派发到这台电脑的任务，若没有，则只提示会话是否更新。点击 Codex 和 WorkBuddy 的条目会直接打开那个对话。反重力和 Muse 只能切回应用。右键对话可查看、复制、导出或交给其他 AI。交接时检查预览，复制并切换后自行粘贴和发送。\n\n有活动表示最近有新步骤，已回复表示出现了答复，两者都不能证明任务成功。记录可能延迟或不全。摘要可能包含私人信息，录屏前可关闭。隐藏后停止生成摘要，蓝点仍在本机检查新任务状态，仅在你选择导出时保存对话文件，不自动发送。","使用说明",MessageBoxButton.OK,MessageBoxImage.Information);
     }
     readonly Dictionary<TextBlock,Activity> ageLabels=new Dictionary<TextBlock,Activity>();
     void RefreshAges(){
@@ -675,7 +676,7 @@ internal sealed partial class Rail : Window {
         if(prior.Length!=next.Length)return false;
         for(int i=0;i<prior.Length;i++){
             var a=prior[i];var b=next[i];
-            if(a.App!=b.App||a.State!=b.State||a.Time!=b.Time||a.Title!=b.Title||a.Text!=b.Text||a.Id!=b.Id)return false;
+            if(a.App!=b.App||a.State!=b.State||a.Time!=b.Time||a.Title!=b.Title||a.Text!=b.Text||a.Id!=b.Id||a.LogPath!=b.LogPath)return false;
         }
         return true;
     }
@@ -702,7 +703,7 @@ internal sealed partial class Rail : Window {
             if(SameRecords(prior,newItems))return;
             records=newItems;
             if(!prior.Select(a=>a.App+a.State).SequenceEqual(records.Select(a=>a.App+a.State)))SyncLaunchers();
-            if(!Slim&&prior.Length>0&&(taskHeld!=null||tasks.IsMouseOver&&!paintNow)){taskRefreshDeferred=true;return;}
+            if(!Slim&&prior.Length>0&&(taskHeld!=null||(tasks.IsMouseOver||MenuOpen)&&!paintNow)){taskRefreshDeferred=true;return;}
             paintNow=false;
             if(records.Length>0)PaintTasks();
         }catch{
@@ -967,8 +968,8 @@ internal sealed partial class Rail : Window {
             Button btn=null;
             btn=Clicker(body,(a.Link==null?"切换到 ":"打开这个对话：")+names[Math.Max(0,Host(a.App))],delegate{OpenTask(a);},new Thickness(9,4,9,4));
             PrepareOnPress(btn,Math.Max(0,Host(a.App)));
-            if(CanCount(a.App))btn.PreviewMouseRightButtonUp+=delegate(object sender,MouseButtonEventArgs e){e.Handled=true;ShowRowMenu(btn,a.App);};
-            btn.ToolTip=new TextBlock{Text=a.Title+(a.Text==""?"":"\n\n"+a.Text)+(a.Link==null?"\n\n点击切回应用窗口":"\n\n点击打开这个对话"),TextWrapping=TextWrapping.Wrap,MaxWidth=330,FontSize=13};
+            if(CanCount(a.App))btn.PreviewMouseRightButtonUp+=delegate(object sender,MouseButtonEventArgs e){e.Handled=true;ShowRowMenu(btn,a.App,a);};
+            btn.ToolTip=new TextBlock{Text=a.Title+(a.Text==""?"":"\n\n"+a.Text)+(a.Link==null?"\n\n点击切回应用窗口":"\n\n点击打开这个对话")+(a.LogPath==null?"":"，右键查看或交接"),TextWrapping=TextWrapping.Wrap,MaxWidth=330,FontSize=13};
             // One element per task, so that a row moves with its line.
             var row=new StackPanel{Background=Brushes.Transparent};row.Children.Add(btn);
             var edge=Rule();edge.Margin=new Thickness(10,1,10,1);row.Children.Add(edge);
